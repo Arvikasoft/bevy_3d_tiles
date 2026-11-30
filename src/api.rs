@@ -130,6 +130,27 @@ pub type TileTextureFn =
 #[derive(Resource, Default, Clone)]
 pub struct TileTextureHook(pub Option<Arc<TileTextureFn>>);
 
+/// The request-hook signature: a request URL → the extra headers to send with
+/// it, as `(name, value)` pairs.
+pub type TileRequestFn = dyn Fn(&str) -> Vec<(String, String)> + Send + Sync;
+
+/// Extra headers for a tileset's HTTP requests, such as an `Authorization`
+/// header for a server that takes its token there rather than in the query.
+///
+/// Called for every HTTP request the crate makes for a tileset (the root,
+/// external tilesets, content, `.3tz` range reads) whose origin (scheme, host
+/// and port) is the origin of the URL the tileset was attached with, and never
+/// for another origin, so a credential does not reach a host it was not issued
+/// for. Called per request, so a host can return a renewed short-lived token.
+/// A tileset keeps the hook that was in place when it was attached. On wasm, a
+/// header such as `Authorization` makes the browser send a CORS preflight,
+/// which the server must allow.
+///
+/// `None` (the default) = no extra headers. Insert before
+/// `add_plugins(Tiles3dPlugin)`, like [`TilePrepareHook`].
+#[derive(Resource, Default, Clone)]
+pub struct TileRequestHook(pub Option<Arc<TileRequestFn>>);
+
 /// The ECEF→world transform the host supplies so the crate can place
 /// planet-georeferenced tilesets (a `region` root, a planetary-scale bounding
 /// volume, or Google Photorealistic 3D Tiles) into the app's local world frame.
