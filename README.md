@@ -122,6 +122,7 @@ optional seams wire it into a host app:
 | `TilePickMesh` (Component) | read it back — the CPU geometry of every tile mesh entity (positions, visible triangles with stable ordinals, a ray-restricted walk, `raycast()`), since tile meshes are `RENDER_WORLD`-only |
 | `HiddenTileFeatures` (Resource) | hide `EXT_mesh_features` features by resolved owner id; affected tiles are re-cut on the GPU in place |
 | `TileSseMultiplier` (Component) | per-set refine-threshold dial on the anchor — coarsen ground/background sets without touching the twins |
+| `TileRequestHook` (Resource) | add headers such as `Authorization` to a tileset's requests; asked per request, and only for the origin the tileset was attached from |
 | `PointTileMaterial` (Resource, `points`) | own the point material (sizing/shading) |
 
 All have inert defaults — a standalone viewer can ignore every one of them.

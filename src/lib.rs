@@ -84,14 +84,14 @@ pub use bevy_3d_tiles_prepare::meshopt;
 pub use api::PointTileMaterial;
 pub use api::{
     EcefOrigin, TileFeaturePick, TileFeatureResolver, TileGeometry, TileOwner, TilePrepareFn,
-    TilePrepareHook, TilePriorityClass, TileSseMultiplier, TileTextureFn, TileTextureHook,
-    Tiles3dCamera, Tiles3dSet,
+    TilePrepareHook, TilePriorityClass, TileRequestFn, TileRequestHook, TileSseMultiplier,
+    TileTextureFn, TileTextureHook, Tiles3dCamera, Tiles3dSet,
 };
 pub use pick::{HiddenTileFeatures, TilePickMesh};
 
 use archive::Archive3tz;
 use content::{DecodedItem, DecodedPrimitive, DecodedTile};
-use fetch::{BudgetCounter, ByteSource, ExplodedBase, LiveSession, TilesetSource};
+use fetch::{BudgetCounter, ByteSource, ExplodedBase, LiveSession, RequestHeaders, TilesetSource};
 use index_writes::TileIndexQueue;
 use pick::FeatureOwners;
 use traversal::{History, SelectParams, TileContent, TileTree, TreeFrame, ZUP_TO_BEVY};
@@ -863,13 +863,14 @@ impl Plugin for Tiles3dPlugin {
             .init_resource::<HiddenTileFeatures>()
             .init_resource::<TileIndexQueue>()
             // Host-supplied seams (defaults are inert: no origin, no resolver,
-            // no prepare hook). The host overwrites these via its own adapter
+            // no hooks). The host overwrites these via its own adapter
             // systems (or pre-inserts them); a standalone viewer leaves them
             // and streams local/relative sets.
             .init_resource::<EcefOrigin>()
             .init_resource::<TileFeatureResolver>()
             .init_resource::<TilePrepareHook>()
             .init_resource::<TileTextureHook>()
+            .init_resource::<TileRequestHook>()
             .add_message::<Tiles3dAttach>()
             .add_message::<Tiles3dDetach>()
             .add_systems(Startup, (latch_compressed_formats, init_dev_tileset))
@@ -928,7 +929,7 @@ fn dev_source_spec() -> Option<String> {
     }
 }
 
-fn init_dev_tileset(channel: Res<Tiles3dChannel>) {
+fn init_dev_tileset(channel: Res<Tiles3dChannel>, request_hook: Res<TileRequestHook>) {
     let Some(spec) = dev_source_spec() else {
         return;
     };
@@ -938,7 +939,7 @@ fn init_dev_tileset(channel: Res<Tiles3dChannel>) {
         spec
     };
     info!("tiles3d: dev trigger — opening {spec}");
-    spawn_tileset_open(spec, None, None, channel.tx.clone());
+    spawn_tileset_open(spec, None, None, channel.tx.clone(), request_hook.0.clone());
 }
 
 /// Drain attach/detach messages from the host's asset loader.
@@ -946,6 +947,7 @@ fn apply_attach_detach(
     mut attaches: MessageReader<Tiles3dAttach>,
     mut detaches: MessageReader<Tiles3dDetach>,
     channel: Res<Tiles3dChannel>,
+    request_hook: Res<TileRequestHook>,
     mut sets: ResMut<Tiles3dSets>,
     mut commands: Commands,
 ) {
@@ -990,6 +992,7 @@ fn apply_attach_detach(
                 main_world_meshes: msg.main_world_meshes,
             }),
             channel.tx.clone(),
+            request_hook.0.clone(),
         );
     }
 }
@@ -1010,9 +1013,10 @@ fn spawn_tileset_open(
     p3dt: Option<P3dtParams>,
     attach: Option<AttachTarget>,
     tx: crossbeam_channel::Sender<Tiles3dMsg>,
+    request_hook: Option<Arc<TileRequestFn>>,
 ) {
     fetch::spawn_io(async move {
-        let result = open_tileset(&spec, p3dt).await;
+        let result = open_tileset(&spec, p3dt, request_hook).await;
         let _ = tx.send(Tiles3dMsg::TilesetOpened {
             label: spec,
             attach,
@@ -1021,14 +1025,14 @@ fn spawn_tileset_open(
     });
 }
 
-fn byte_source_for(spec: &str) -> ByteSource {
+fn byte_source_for(spec: &str, headers: Option<RequestHeaders>) -> ByteSource {
     if spec.starts_with("http://") || spec.starts_with("https://") {
-        ByteSource::Http(spec.to_string())
+        ByteSource::Http(spec.to_string(), headers)
     } else {
         #[cfg(target_arch = "wasm32")]
         {
             // Relative paths are same-origin URLs in the browser.
-            ByteSource::Http(spec.to_string())
+            ByteSource::Http(spec.to_string(), headers)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1093,12 +1097,15 @@ fn adopt_session(live: &LiveSession, tileset: &schema::Tileset) {
 async fn open_tileset(
     spec: &str,
     p3dt: Option<P3dtParams>,
+    request_hook: Option<Arc<TileRequestFn>>,
 ) -> Result<(TilesetSource, Box<schema::Tileset>), String> {
+    let headers = request_hook.map(|hook| RequestHeaders::new(spec, hook));
     if let Some(p3dt) = p3dt {
         // Live sessioned endpoint (Google P3DT): keyed, budget-capped,
         // never CAS-cached. The root fetch is the billed "root request".
         let budget = BudgetCounter::new(p3dt.daily_request_cap, Some("p3dt"));
-        let live = Arc::new(LiveSession::new(spec, p3dt.api_key, budget));
+        let live =
+            Arc::new(LiveSession::new(spec, p3dt.api_key, budget).with_request_headers(headers));
         let source = TilesetSource::Live(live.clone());
         let bytes = source
             .read_entry_cached(spec, None)
@@ -1109,27 +1116,13 @@ async fn open_tileset(
         return Ok((source, Box::new(tileset)));
     }
     let source = if is_archive_spec(spec) {
-        let archive = Archive3tz::open(byte_source_for(spec))
+        let archive = Archive3tz::open(byte_source_for(spec, headers))
             .await
             .map_err(|e| format!("open 3tz: {e}"))?;
         TilesetSource::Archive(Arc::new(archive))
     } else {
         // `…/tileset.json` (or a bare base): entries resolve against the base.
-        let base = spec.strip_suffix("tileset.json").unwrap_or(spec);
-        let base = base.trim_end_matches('/');
-        let exploded = if base.starts_with("http://") || base.starts_with("https://") {
-            ExplodedBase::Url(base.to_string())
-        } else {
-            #[cfg(target_arch = "wasm32")]
-            {
-                ExplodedBase::Url(base.to_string())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                ExplodedBase::Dir(base.into())
-            }
-        };
-        TilesetSource::Exploded(exploded)
+        TilesetSource::Exploded(ExplodedBase::for_spec(spec, headers))
     };
     let bytes = source
         .read_entry_cached("tileset.json", None)
@@ -3568,7 +3561,11 @@ mod tests {
             id: 1,
             label: "synth".into(),
             tree,
-            source: TilesetSource::Exploded(ExplodedBase::Url("http://x".into())),
+            source: TilesetSource::Exploded(ExplodedBase::Url {
+                base: "http://x".into(),
+                query: None,
+                headers: None,
+            }),
             slots: vec![
                 TileSlot::Ready {
                     entity: None,

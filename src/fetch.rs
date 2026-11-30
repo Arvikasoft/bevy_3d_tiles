@@ -29,6 +29,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::api::TileRequestFn;
+
 /// IO failure for a tile/tileset byte source.
 #[derive(Debug, Clone, thiserror::Error)]
 pub enum FetchError {
@@ -218,7 +220,7 @@ pub fn unregister_abort(generation: u64) {
 pub enum ByteSource {
     Mem(Arc<Vec<u8>>),
     File(PathBuf),
-    Http(String),
+    Http(String, Option<RequestHeaders>),
     /// Test-only: `Mem` plus a request counter, for asserting round-trip
     /// budgets (the `.3tz` fast-open contract in `archive.rs`).
     #[cfg(test)]
@@ -235,7 +237,7 @@ impl ByteSource {
             ByteSource::File(path) => std::fs::metadata(path)
                 .map(|m| m.len())
                 .map_err(|e| FetchError::Io(format!("{}: {e}", path.display()))),
-            ByteSource::Http(url) => http_size(url).await,
+            ByteSource::Http(url, headers) => http_size(url, &headers_for(url, headers)).await,
             #[cfg(test)]
             ByteSource::Counting(inner, _) => Ok(inner.len() as u64),
         }
@@ -274,7 +276,9 @@ impl ByteSource {
                     .map_err(|e| FetchError::Io(format!("short read at {start}+{len}: {e}")))?;
                 Ok(out)
             }
-            ByteSource::Http(url) => http_range(url, start, len, abort).await,
+            ByteSource::Http(url, headers) => {
+                http_range(url, start, len, abort, &headers_for(url, headers)).await
+            }
             #[cfg(test)]
             ByteSource::Counting(inner, hits) => {
                 hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -306,19 +310,21 @@ impl ByteSource {
                     .map_err(|e| FetchError::Io(e.to_string()))?;
                 Ok(out)
             }
-            ByteSource::Http(url) => match http_range(url, 0, n, None).await {
-                // A range-less dev server 200s the whole body and the strict
-                // slice in http_range rejects short files — take ≤ n instead.
-                Err(FetchError::OutOfRange { .. }) => {
-                    let mut all = self.read_all_abortable(None).await?;
-                    all.truncate(n as usize);
-                    Ok(all)
+            ByteSource::Http(url, headers) => {
+                match http_range(url, 0, n, None, &headers_for(url, headers)).await {
+                    // A range-less dev server 200s the whole body and the strict
+                    // slice in http_range rejects short files — take ≤ n instead.
+                    Err(FetchError::OutOfRange { .. }) => {
+                        let mut all = self.read_all_abortable(None).await?;
+                        all.truncate(n as usize);
+                        Ok(all)
+                    }
+                    other => other.map(|mut b| {
+                        b.truncate(n as usize);
+                        b
+                    }),
                 }
-                other => other.map(|mut b| {
-                    b.truncate(n as usize);
-                    b
-                }),
-            },
+            }
             #[cfg(test)]
             ByteSource::Counting(inner, hits) => {
                 hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -332,7 +338,7 @@ impl ByteSource {
     /// the source itself is.
     pub async fn read_suffix(&self, n: u64) -> Result<(Vec<u8>, u64), FetchError> {
         match self {
-            ByteSource::Http(url) => http_suffix(url, n).await,
+            ByteSource::Http(url, headers) => http_suffix(url, n, &headers_for(url, headers)).await,
             #[cfg(test)]
             ByteSource::Counting(inner, hits) => {
                 hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -366,9 +372,65 @@ impl ByteSource {
             ByteSource::File(path) => {
                 std::fs::read(path).map_err(|e| FetchError::Io(format!("{}: {e}", path.display())))
             }
-            ByteSource::Http(url) => http_get_all(url, abort).await,
+            ByteSource::Http(url, headers) => {
+                http_get_all(url, abort, &headers_for(url, headers)).await
+            }
         }
     }
+}
+
+/// A [`crate::TileRequestHook`] bound to the origin of a tileset's root.
+#[derive(Clone)]
+pub struct RequestHeaders {
+    /// `None` for a relative root: the page's origin, shared by relative URLs.
+    origin: Option<String>,
+    hook: Arc<TileRequestFn>,
+}
+
+impl RequestHeaders {
+    pub fn new(root_url: &str, hook: Arc<TileRequestFn>) -> Self {
+        Self {
+            origin: url_origin(root_url).map(str::to_string),
+            hook,
+        }
+    }
+
+    fn for_url(&self, url: &str) -> Vec<(String, String)> {
+        if url_origin(url) == self.origin.as_deref() {
+            (self.hook)(url)
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+impl std::fmt::Debug for RequestHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestHeaders")
+            .field("origin", &self.origin)
+            .finish_non_exhaustive()
+    }
+}
+
+fn headers_for(url: &str, headers: &Option<RequestHeaders>) -> Vec<(String, String)> {
+    match headers {
+        Some(headers) => headers.for_url(url),
+        None => Vec::new(),
+    }
+}
+
+/// `scheme://authority` of an absolute URL; `None` for a relative one.
+fn url_origin(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if scheme.is_empty()
+        || !scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    {
+        return None;
+    }
+    let authority = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&url[..scheme.len() + 3 + authority])
 }
 
 // ── Live sessioned sources (Google P3DT) ─────────────────────────────────────
@@ -495,27 +557,25 @@ pub struct LiveSession {
     key: String,
     session: std::sync::Mutex<Option<String>>,
     budget: BudgetCounter,
+    headers: Option<RequestHeaders>,
 }
 
 impl LiveSession {
     /// `root_url` = the full root-tileset URL; the key is appended per
     /// request (never stored inside entry URIs).
     pub fn new(root_url: &str, key: String, budget: BudgetCounter) -> Self {
-        let base = root_url
-            .find("://")
-            .and_then(|at| {
-                root_url[at + 3..]
-                    .find('/')
-                    .map(|slash| &root_url[..at + 3 + slash])
-            })
-            .unwrap_or(root_url)
-            .to_string();
         Self {
-            base,
+            base: url_origin(root_url).unwrap_or(root_url).to_string(),
             key,
             session: std::sync::Mutex::new(None),
             budget,
+            headers: None,
         }
+    }
+
+    pub fn with_request_headers(mut self, headers: Option<RequestHeaders>) -> Self {
+        self.headers = headers;
+        self
     }
 
     pub fn budget(&self) -> &BudgetCounter {
@@ -540,24 +600,26 @@ impl LiveSession {
         } else {
             format!("{}/{}", self.base, uri.trim_start_matches('/'))
         };
-        let mut append = |k: &str, v: &str| {
-            let marker = format!("{k}=");
-            let has = url
-                .split_once('?')
-                .map(|(_, q)| q.split('&').any(|p| p.starts_with(&marker)))
-                .unwrap_or(false);
-            if !has {
-                url.push(if url.contains('?') { '&' } else { '?' });
-                url.push_str(&marker);
-                url.push_str(v);
-            }
-        };
-        append("key", &self.key);
+        append_query_param(&mut url, &format!("key={}", self.key));
         let session = self.session.lock().unwrap().clone();
         if let Some(session) = session {
-            append("session", &session);
+            append_query_param(&mut url, &format!("session={session}"));
         }
         url
+    }
+}
+
+/// Append `param` (`name=value` or a bare `name`) unless the URL has `name`.
+fn append_query_param(url: &mut String, param: &str) {
+    let name = param.split_once('=').map_or(param, |(name, _)| name);
+    let present = url.split_once('?').is_some_and(|(_, query)| {
+        query
+            .split('&')
+            .any(|p| p.split_once('=').map_or(p, |(n, _)| n) == name)
+    });
+    if !present {
+        url.push(if url.contains('?') { '&' } else { '?' });
+        url.push_str(param);
     }
 }
 
@@ -596,17 +658,61 @@ pub enum TilesetSource {
 #[derive(Debug, Clone)]
 pub enum ExplodedBase {
     Dir(PathBuf),
-    /// Kept WITHOUT a trailing slash; `join` inserts it.
-    Url(String),
+    Url {
+        /// Kept WITHOUT a trailing slash; `join` inserts it.
+        base: String,
+        /// Root URL query, appended to every entry request (as CesiumJS does).
+        query: Option<String>,
+        headers: Option<RequestHeaders>,
+    },
 }
 
 impl ExplodedBase {
+    /// Base for a `…/tileset.json` spec: query kept, fragment dropped.
+    pub fn for_spec(spec: &str, headers: Option<RequestHeaders>) -> Self {
+        let spec = spec.split('#').next().unwrap_or(spec);
+        let (path, query) = match spec.split_once('?') {
+            Some((path, query)) => (path, Some(query).filter(|q| !q.is_empty())),
+            None => (spec, None),
+        };
+        let base = path.strip_suffix("tileset.json").unwrap_or(path);
+        let base = base.trim_end_matches('/');
+        let url = || ExplodedBase::Url {
+            base: base.to_string(),
+            query: query.map(str::to_string),
+            headers: headers.clone(),
+        };
+        if base.starts_with("http://") || base.starts_with("https://") {
+            url()
+        } else {
+            // Relative paths are same-origin URLs in the browser.
+            #[cfg(target_arch = "wasm32")]
+            {
+                url()
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                ExplodedBase::Dir(base.into())
+            }
+        }
+    }
+
     fn join(&self, rel: &str) -> ByteSource {
         let rel = rel.trim_start_matches('/');
         match self {
             ExplodedBase::Dir(dir) => ByteSource::File(dir.join(rel)),
-            ExplodedBase::Url(base) => {
-                ByteSource::Http(format!("{}/{rel}", base.trim_end_matches('/')))
+            ExplodedBase::Url {
+                base,
+                query,
+                headers,
+            } => {
+                let mut url = format!("{}/{rel}", base.trim_end_matches('/'));
+                for param in query.iter().flat_map(|q| q.split('&')) {
+                    if !param.is_empty() {
+                        append_query_param(&mut url, param);
+                    }
+                }
+                ByteSource::Http(url, headers.clone())
             }
         }
     }
@@ -648,7 +754,9 @@ impl TilesetSource {
                         .try_acquire()
                         .map_err(FetchError::BudgetExhausted)?;
                 }
-                ByteSource::Http(url).read_all_abortable(abort).await
+                ByteSource::Http(url, live.headers.clone())
+                    .read_all_abortable(abort)
+                    .await
             }
         }
     }
@@ -723,10 +831,10 @@ impl TilesetSource {
     fn entry_cache_key(&self, uri: &str) -> Option<String> {
         let base = match self {
             TilesetSource::Archive(ar) => match ar.source() {
-                ByteSource::Http(url) => url.as_str(),
+                ByteSource::Http(url, _) => url.as_str(),
                 _ => return None,
             },
-            TilesetSource::Exploded(ExplodedBase::Url(base)) => base.as_str(),
+            TilesetSource::Exploded(ExplodedBase::Url { base, .. }) => base.as_str(),
             TilesetSource::Exploded(ExplodedBase::Dir(_)) => return None,
             // Live content must never get a cache key (ToS — see above).
             TilesetSource::Live(_) => return None,
@@ -846,8 +954,8 @@ fn parse_content_range_total(value: &str) -> Option<u64> {
 /// An explicit range is answered correctly by every origin and CDN we have
 /// measured, so asking only ever in that form removes the whole class.
 #[cfg(target_arch = "wasm32")]
-async fn http_size(url: &str) -> Result<u64, FetchError> {
-    let resp = gloo_net::http::Request::get(url)
+async fn http_size(url: &str, headers: &[(String, String)]) -> Result<u64, FetchError> {
+    let resp = with_headers(gloo_net::http::Request::get(url), headers)?
         .header("Range", "bytes=0-0")
         .send()
         .await
@@ -875,6 +983,25 @@ async fn http_size(url: &str) -> Result<u64, FetchError> {
     }
 }
 
+/// Fallible, unlike gloo's `header`, which aborts the module on an invalid
+/// name or value. The error names the header but never its value.
+#[cfg(target_arch = "wasm32")]
+fn with_headers(
+    request: gloo_net::http::RequestBuilder,
+    headers: &[(String, String)],
+) -> Result<gloo_net::http::RequestBuilder, FetchError> {
+    if headers.is_empty() {
+        return Ok(request);
+    }
+    let raw = web_sys::Headers::new()
+        .map_err(|_| FetchError::Http("cannot create request headers".to_string()))?;
+    for (name, value) in headers {
+        raw.set(name, value)
+            .map_err(|_| FetchError::Http(format!("invalid request header `{name}`")))?;
+    }
+    Ok(request.headers(gloo_net::http::Headers::from_raw(raw)))
+}
+
 /// Map a gloo fetch error, recognizing user-triggered aborts.
 #[cfg(target_arch = "wasm32")]
 fn map_gloo_error(e: gloo_net::Error, abort: Option<&AbortHandle>) -> FetchError {
@@ -891,9 +1018,10 @@ async fn http_range(
     start: u64,
     len: u64,
     abort: Option<&AbortHandle>,
+    headers: &[(String, String)],
 ) -> Result<Vec<u8>, FetchError> {
     let end = start + len - 1;
-    let resp = gloo_net::http::Request::get(url)
+    let resp = with_headers(gloo_net::http::Request::get(url), headers)?
         .header("Range", &format!("bytes={start}-{end}"))
         .abort_signal(abort.map(|a| a.signal()).as_ref())
         .send()
@@ -935,19 +1063,27 @@ async fn http_range(
 /// That is the right trade: Azure never honoured them anyway (it answers 200 +
 /// full body), so this path already cost two requests everywhere we deploy.
 #[cfg(target_arch = "wasm32")]
-async fn http_suffix(url: &str, n: u64) -> Result<(Vec<u8>, u64), FetchError> {
-    let total = http_size(url).await?;
+async fn http_suffix(
+    url: &str,
+    n: u64,
+    headers: &[(String, String)],
+) -> Result<(Vec<u8>, u64), FetchError> {
+    let total = http_size(url, headers).await?;
     if total == 0 {
         return Ok((Vec::new(), 0));
     }
     let n = n.min(total);
-    let bytes = http_range(url, total - n, n, None).await?;
+    let bytes = http_range(url, total - n, n, None, headers).await?;
     Ok((bytes, total))
 }
 
 #[cfg(target_arch = "wasm32")]
-async fn http_get_all(url: &str, abort: Option<&AbortHandle>) -> Result<Vec<u8>, FetchError> {
-    let resp = gloo_net::http::Request::get(url)
+async fn http_get_all(
+    url: &str,
+    abort: Option<&AbortHandle>,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>, FetchError> {
+    let resp = with_headers(gloo_net::http::Request::get(url), headers)?
         .abort_signal(abort.map(|a| a.signal()).as_ref())
         .send()
         .await
@@ -966,9 +1102,8 @@ async fn http_get_all(url: &str, abort: Option<&AbortHandle>) -> Result<Vec<u8>,
 /// Native twin of the wasm [`http_size`] — explicit 1-byte range, never a
 /// suffix probe. See the wasm one for why.
 #[cfg(not(target_arch = "wasm32"))]
-async fn http_size(url: &str) -> Result<u64, FetchError> {
-    let resp = reqwest::blocking::Client::new()
-        .get(url)
+async fn http_size(url: &str, headers: &[(String, String)]) -> Result<u64, FetchError> {
+    let resp = with_headers(reqwest::blocking::Client::new().get(url), headers)
         .header("Range", "bytes=0-0")
         .send()
         .map_err(|e| FetchError::Http(e.to_string()))?;
@@ -992,16 +1127,27 @@ async fn http_size(url: &str) -> Result<u64, FetchError> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn with_headers(
+    mut request: reqwest::blocking::RequestBuilder,
+    headers: &[(String, String)],
+) -> reqwest::blocking::RequestBuilder {
+    for (name, value) in headers {
+        request = request.header(name, value);
+    }
+    request
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 async fn http_range(
     url: &str,
     start: u64,
     len: u64,
     abort: Option<&AbortHandle>,
+    headers: &[(String, String)],
 ) -> Result<Vec<u8>, FetchError> {
     check_abort(abort)?;
     let end = start + len - 1;
-    let resp = reqwest::blocking::Client::new()
-        .get(url)
+    let resp = with_headers(reqwest::blocking::Client::new().get(url), headers)
         .header("Range", format!("bytes={start}-{end}"))
         .send()
         .map_err(|e| FetchError::Http(e.to_string()))?;
@@ -1034,20 +1180,30 @@ async fn http_range(
 /// That is the right trade: Azure never honoured them anyway (it answers 200 +
 /// full body), so this path already cost two requests everywhere we deploy.
 #[cfg(not(target_arch = "wasm32"))]
-async fn http_suffix(url: &str, n: u64) -> Result<(Vec<u8>, u64), FetchError> {
-    let total = http_size(url).await?;
+async fn http_suffix(
+    url: &str,
+    n: u64,
+    headers: &[(String, String)],
+) -> Result<(Vec<u8>, u64), FetchError> {
+    let total = http_size(url, headers).await?;
     if total == 0 {
         return Ok((Vec::new(), 0));
     }
     let n = n.min(total);
-    let bytes = http_range(url, total - n, n, None).await?;
+    let bytes = http_range(url, total - n, n, None, headers).await?;
     Ok((bytes, total))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-async fn http_get_all(url: &str, abort: Option<&AbortHandle>) -> Result<Vec<u8>, FetchError> {
+async fn http_get_all(
+    url: &str,
+    abort: Option<&AbortHandle>,
+    headers: &[(String, String)],
+) -> Result<Vec<u8>, FetchError> {
     check_abort(abort)?;
-    let resp = reqwest::blocking::get(url).map_err(|e| FetchError::Http(e.to_string()))?;
+    let resp = with_headers(reqwest::blocking::Client::new().get(url), headers)
+        .send()
+        .map_err(|e| FetchError::Http(e.to_string()))?;
     if !resp.status().is_success() {
         return Err(FetchError::Http(format!(
             "status {} for GET {url}",
@@ -1149,6 +1305,184 @@ mod tests {
             live.entry_url("/x.glb?session=OTHER"),
             "https://tile.googleapis.com/x.glb?session=OTHER&key=KEY1"
         );
+    }
+
+    fn entry_request_url(base: &ExplodedBase, uri: &str) -> String {
+        match base.join(uri) {
+            ByteSource::Http(url, _) => url,
+            other => panic!("{uri} resolved to {other:?}, not to an HTTP request"),
+        }
+    }
+
+    /// The root query reaches every entry request; an entry's own value wins.
+    #[test]
+    fn exploded_entries_keep_the_root_query() {
+        let base = ExplodedBase::for_spec(
+            "https://h.example/a/tileset.json?v=1&access_token=T#top",
+            None,
+        );
+        assert_eq!(
+            entry_request_url(&base, "tileset.json"),
+            "https://h.example/a/tileset.json?v=1&access_token=T"
+        );
+        assert_eq!(
+            entry_request_url(&base, "sub/tileset.json"),
+            "https://h.example/a/sub/tileset.json?v=1&access_token=T"
+        );
+        assert_eq!(
+            entry_request_url(&base, "/c/0.b3dm"),
+            "https://h.example/a/c/0.b3dm?v=1&access_token=T"
+        );
+        assert_eq!(
+            entry_request_url(&base, "c/1.b3dm?v=2"),
+            "https://h.example/a/c/1.b3dm?v=2&access_token=T"
+        );
+        let plain = ExplodedBase::for_spec("https://h.example/a/", None);
+        assert_eq!(
+            entry_request_url(&plain, "c/0.b3dm"),
+            "https://h.example/a/c/0.b3dm"
+        );
+    }
+
+    /// A rotating token in the root query must not split the cache.
+    #[test]
+    fn exploded_cache_key_leaves_out_the_root_query() {
+        let source = TilesetSource::Exploded(ExplodedBase::for_spec(
+            "https://h.example/a/tileset.json?access_token=T",
+            None,
+        ));
+        assert_eq!(
+            source.entry_cache_key("c/0.b3dm").as_deref(),
+            Some("https://h.example/a/c/0.b3dm")
+        );
+    }
+
+    /// Echoes the request URL as the token.
+    fn echo_hook() -> Arc<TileRequestFn> {
+        Arc::new(|url: &str| vec![("Authorization".to_string(), format!("Bearer {url}"))])
+    }
+
+    #[test]
+    fn url_origin_is_scheme_and_authority() {
+        assert_eq!(
+            url_origin("https://h.example:8443/a?b#c"),
+            Some("https://h.example:8443")
+        );
+        assert_eq!(
+            url_origin("https://h.example?x=1"),
+            Some("https://h.example")
+        );
+        assert_eq!(url_origin("https://h.example"), Some("https://h.example"));
+        // A URL in a relative URL's query is not its origin.
+        assert_eq!(url_origin("/a?next=https://h.example/"), None);
+        assert_eq!(url_origin("c/0.b3dm"), None);
+    }
+
+    /// Headers go only to the root's scheme + host + port; a relative root's
+    /// only to relative URLs.
+    #[test]
+    fn request_headers_stay_on_the_root_origin() {
+        let headers = RequestHeaders::new("https://h.example/a/tileset.json?v=1", echo_hook());
+        assert_eq!(
+            headers.for_url("https://h.example/a/c/0.b3dm?v=1"),
+            vec![(
+                "Authorization".to_string(),
+                "Bearer https://h.example/a/c/0.b3dm?v=1".to_string()
+            )]
+        );
+        for other in [
+            "https://other.example/a/c/0.b3dm",
+            "http://h.example/a/c/0.b3dm",
+            "https://h.example:8443/a/c/0.b3dm",
+            "https://h.example.other.example/a/c/0.b3dm",
+            "https://h.example@other.example/a/c/0.b3dm",
+            "/a/c/0.b3dm",
+        ] {
+            assert!(headers.for_url(other).is_empty(), "{other}");
+        }
+        let relative = RequestHeaders::new("/tiles/tileset.json", echo_hook());
+        assert!(!relative.for_url("/tiles/c/0.b3dm").is_empty());
+        assert!(
+            relative
+                .for_url("https://h.example/tiles/c/0.b3dm")
+                .is_empty()
+        );
+    }
+
+    /// Serve one request with `body`; hands back its lower-cased head.
+    fn serve_once(body: &'static [u8]) -> (u16, std::sync::mpsc::Receiver<String>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a local port");
+        let port = listener.local_addr().expect("local address").port();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept the request");
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") {
+                stream.read_exact(&mut byte).expect("read the request head");
+                head.push(byte[0]);
+            }
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .expect("write the response head");
+            stream.write_all(body).expect("write the response body");
+            tx.send(String::from_utf8_lossy(&head).to_lowercase())
+                .expect("hand back the request head");
+        });
+        (port, rx)
+    }
+
+    /// Headers reach the server on a GET and a range read, not another origin.
+    #[test]
+    fn request_hook_headers_reach_the_server() {
+        let (port, head) = serve_once(b"tile");
+        let root = format!("http://127.0.0.1:{port}/a/tileset.json?v=1");
+        let base = ExplodedBase::for_spec(&root, Some(RequestHeaders::new(&root, echo_hook())));
+        let bytes = bevy::tasks::block_on(base.join("c/0.glb").read_all_abortable(None))
+            .expect("GET the entry");
+        assert_eq!(bytes, b"tile");
+        let head = head.recv().expect("the GET's head");
+        assert!(
+            head.starts_with("get /a/c/0.glb?v=1 http/1.1\r\n"),
+            "{head}"
+        );
+        assert!(
+            head.contains(&format!(
+                "\r\nauthorization: bearer http://127.0.0.1:{port}/a/c/0.glb?v=1\r\n"
+            )),
+            "{head}"
+        );
+
+        let (port, head) = serve_once(b"0123456789");
+        let root = format!("http://127.0.0.1:{port}/a.3tz");
+        let archive = ByteSource::Http(root.clone(), Some(RequestHeaders::new(&root, echo_hook())));
+        let bytes = bevy::tasks::block_on(archive.read(2, 3)).expect("range read");
+        assert_eq!(bytes, b"234");
+        let head = head.recv().expect("the range read's head");
+        assert!(head.contains("\r\nrange: bytes=2-4\r\n"), "{head}");
+        assert!(
+            head.contains(&format!(
+                "\r\nauthorization: bearer http://127.0.0.1:{port}/a.3tz\r\n"
+            )),
+            "{head}"
+        );
+
+        // Another port = another origin.
+        let (port, head) = serve_once(b"tile");
+        let elsewhere = ByteSource::Http(
+            format!("http://127.0.0.1:{port}/a/c/0.glb"),
+            Some(RequestHeaders::new(
+                "http://127.0.0.1:1/a/tileset.json",
+                echo_hook(),
+            )),
+        );
+        bevy::tasks::block_on(elsewhere.read_all_abortable(None)).expect("GET the entry");
+        let head = head.recv().expect("the GET's head");
+        assert!(!head.contains("\r\nauthorization:"), "{head}");
     }
 
     #[test]
