@@ -130,6 +130,18 @@ pub type TileTextureFn =
 #[derive(Resource, Default, Clone)]
 pub struct TileTextureHook(pub Option<Arc<TileTextureFn>>);
 
+/// The request-hook signature: request URL → extra `(name, value)` headers.
+pub type TileRequestFn = dyn Fn(&str) -> Vec<(String, String)> + Send + Sync;
+
+/// Extra headers for a tileset's HTTP requests. Asked per request, so a
+/// short-lived token can rotate, and only for the origin the tileset was
+/// attached with. Send a token as `Authorization`: a redirect to another host
+/// drops it, but keeps any other header. An invalid header fails the request.
+/// `None` (the default) = no extra headers. Insert before
+/// `add_plugins(Tiles3dPlugin)`, like [`TilePrepareHook`].
+#[derive(Resource, Default, Clone)]
+pub struct TileRequestHook(pub Option<Arc<TileRequestFn>>);
+
 /// The ECEF→world transform the host supplies so the crate can place
 /// planet-georeferenced tilesets (a `region` root, a planetary-scale bounding
 /// volume, or Google Photorealistic 3D Tiles) into the app's local world frame.

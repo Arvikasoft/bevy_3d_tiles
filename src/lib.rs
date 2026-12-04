@@ -9,7 +9,8 @@
 //!   two range-GETs per entry; one blob per tileset asset).
 //! * [`traversal`] — flattened tile tree + the per-frame selection algorithm
 //!   (per-tile geometricError SSE, zoom-out protection, frame-history
-//!   kicking, Urgent/Normal/Preload priorities).
+//!   kicking, Urgent/Progressive/Descend/Normal/Preload priorities, and
+//!   CesiumJS's optional request policies).
 //! * [`fetch`] — byte sources (HTTP range / file / memory), Cache-Storage CAS
 //!   for tile entries, abort plumbing, and the never-block-the-executor task
 //!   spawning discipline.
@@ -84,14 +85,15 @@ pub use bevy_3d_tiles_prepare::meshopt;
 pub use api::PointTileMaterial;
 pub use api::{
     EcefOrigin, TileFeaturePick, TileFeatureResolver, TileGeometry, TileOwner, TilePrepareFn,
-    TilePrepareHook, TilePriorityClass, TileSseMultiplier, TileTextureFn, TileTextureHook,
-    Tiles3dCamera, Tiles3dSet,
+    TilePrepareHook, TilePriorityClass, TileRequestFn, TileRequestHook, TileSseMultiplier,
+    TileTextureFn, TileTextureHook, Tiles3dCamera, Tiles3dSet,
 };
 pub use pick::{HiddenTileFeatures, TilePickMesh};
+pub use traversal::{Foveated, SkipLod};
 
 use archive::Archive3tz;
 use content::{DecodedItem, DecodedPrimitive, DecodedTile};
-use fetch::{BudgetCounter, ByteSource, ExplodedBase, LiveSession, TilesetSource};
+use fetch::{BudgetCounter, ByteSource, ExplodedBase, LiveSession, RequestHeaders, TilesetSource};
 use index_writes::TileIndexQueue;
 use pick::FeatureOwners;
 use traversal::{History, SelectParams, TileContent, TileTree, TreeFrame, ZUP_TO_BEVY};
@@ -199,6 +201,30 @@ pub struct Tiles3dConfig {
     /// to latch near the 4 GiB linear-memory wall, where another decode spike
     /// would trap the module.
     pub halt_new_loads: bool,
+    /// CesiumJS's skipping of levels of detail ([`SkipLod`]): only some
+    /// intermediate levels on the way down to the final tiles are downloaded,
+    /// and the view swaps from a coarse level straight to a much finer one.
+    /// `None` (the default) loads every level. `Some(SkipLod::default())` is
+    /// CesiumJS's 1024 / 16 / 1.
+    pub skip_lod: Option<SkipLod>,
+    /// CesiumJS's progressive resolution (`progressiveResolutionHeightFraction`):
+    /// the tiles a screen this fraction as tall would need load first, which
+    /// completes a coarse view of the whole screen early. `0` (the default)
+    /// turns it off, as does any value outside (0, 0.5]. CesiumJS uses 0.3.
+    pub progressive_resolution_height_fraction: f64,
+    /// CesiumJS's request culling while moving
+    /// (`cullRequestsWhileMovingMultiplier`): no new load starts for a tile
+    /// while `multiplier × camera movement per frame / max(tile diameter, 1)
+    /// ≥ 1`, so small tiles wait during a camera flight and large ones still
+    /// load. Loads already in flight go on. `0` (the default) turns it off.
+    /// CesiumJS uses 60.
+    pub cull_requests_while_moving_multiplier: f64,
+    /// CesiumJS's foveated hold-back ([`Foveated`]): loads away from the
+    /// centre of the view sort last, and wait until the camera has been still
+    /// briefly. It needs bevy's `Time<Real>` clock (any app with
+    /// `TimePlugin`); without it nothing is held back. `None` (the default)
+    /// turns it off.
+    pub foveated: Option<Foveated>,
 }
 
 /// SSE-threshold inflation for the memory-pressure valve: 1.0 under budget,
@@ -250,9 +276,21 @@ impl Default for Tiles3dConfig {
             memory_budget_bytes: 0,
             external_pressure: 1.0,
             halt_new_loads: false,
+            // CesiumJS's request policies are opt-in: each changes which
+            // tiles load and when, so existing hosts keep today's behaviour.
+            skip_lod: None,
+            progressive_resolution_height_fraction: 0.0,
+            cull_requests_while_moving_multiplier: 0.0,
+            foveated: None,
         }
     }
 }
+
+/// Camera movement per frame (in the tileset's frame) below which the camera
+/// counts as still for [`Foveated::time_delay_s`]. A smoothed orbit camera
+/// keeps easing by ever smaller steps for a while after the input stops; those
+/// steps must not keep restarting the clock.
+const CAMERA_STILL_MOVEMENT: f64 = 1e-3;
 
 /// Google P3DT per-layer config, denormalized from the project row.
 #[derive(Debug, Clone)]
@@ -498,6 +536,22 @@ pub struct ActiveTileset {
     copyrights: BTreeSet<String>,
     /// Budget-exhausted warning emitted (log once, not per frame).
     budget_warned: bool,
+    /// The camera position in this set's frame at the last Drive, and how far
+    /// it moved in that frame: the request rules read the movement, and use
+    /// the previous frame's when this frame's is 0, as CesiumJS does.
+    camera: CameraTrack,
+}
+
+/// What the request rules know about the camera's motion, per tileset.
+#[derive(Debug, Clone, Copy, Default)]
+struct CameraTrack {
+    /// Position in the set's frame at the last Drive; `None` before the first.
+    position: Option<DVec3>,
+    /// Movement during the last Drive.
+    movement: f64,
+    /// `Time<Real>` elapsed seconds when the camera last moved more than
+    /// [`CAMERA_STILL_MOVEMENT`]; `None` if it has not since the set opened.
+    moved_at_s: Option<f64>,
 }
 
 impl ActiveTileset {
@@ -863,13 +917,14 @@ impl Plugin for Tiles3dPlugin {
             .init_resource::<HiddenTileFeatures>()
             .init_resource::<TileIndexQueue>()
             // Host-supplied seams (defaults are inert: no origin, no resolver,
-            // no prepare hook). The host overwrites these via its own adapter
+            // no hooks). The host overwrites these via its own adapter
             // systems (or pre-inserts them); a standalone viewer leaves them
             // and streams local/relative sets.
             .init_resource::<EcefOrigin>()
             .init_resource::<TileFeatureResolver>()
             .init_resource::<TilePrepareHook>()
             .init_resource::<TileTextureHook>()
+            .init_resource::<TileRequestHook>()
             .add_message::<Tiles3dAttach>()
             .add_message::<Tiles3dDetach>()
             .add_systems(Startup, (latch_compressed_formats, init_dev_tileset))
@@ -928,7 +983,7 @@ fn dev_source_spec() -> Option<String> {
     }
 }
 
-fn init_dev_tileset(channel: Res<Tiles3dChannel>) {
+fn init_dev_tileset(channel: Res<Tiles3dChannel>, request_hook: Res<TileRequestHook>) {
     let Some(spec) = dev_source_spec() else {
         return;
     };
@@ -938,7 +993,7 @@ fn init_dev_tileset(channel: Res<Tiles3dChannel>) {
         spec
     };
     info!("tiles3d: dev trigger — opening {spec}");
-    spawn_tileset_open(spec, None, None, channel.tx.clone());
+    spawn_tileset_open(spec, None, None, channel.tx.clone(), request_hook.0.clone());
 }
 
 /// Drain attach/detach messages from the host's asset loader.
@@ -946,6 +1001,7 @@ fn apply_attach_detach(
     mut attaches: MessageReader<Tiles3dAttach>,
     mut detaches: MessageReader<Tiles3dDetach>,
     channel: Res<Tiles3dChannel>,
+    request_hook: Res<TileRequestHook>,
     mut sets: ResMut<Tiles3dSets>,
     mut commands: Commands,
 ) {
@@ -990,6 +1046,7 @@ fn apply_attach_detach(
                 main_world_meshes: msg.main_world_meshes,
             }),
             channel.tx.clone(),
+            request_hook.0.clone(),
         );
     }
 }
@@ -1010,9 +1067,10 @@ fn spawn_tileset_open(
     p3dt: Option<P3dtParams>,
     attach: Option<AttachTarget>,
     tx: crossbeam_channel::Sender<Tiles3dMsg>,
+    request_hook: Option<Arc<TileRequestFn>>,
 ) {
     fetch::spawn_io(async move {
-        let result = open_tileset(&spec, p3dt).await;
+        let result = open_tileset(&spec, p3dt, request_hook).await;
         let _ = tx.send(Tiles3dMsg::TilesetOpened {
             label: spec,
             attach,
@@ -1021,14 +1079,14 @@ fn spawn_tileset_open(
     });
 }
 
-fn byte_source_for(spec: &str) -> ByteSource {
+fn byte_source_for(spec: &str, headers: Option<RequestHeaders>) -> ByteSource {
     if spec.starts_with("http://") || spec.starts_with("https://") {
-        ByteSource::Http(spec.to_string())
+        ByteSource::Http(spec.to_string(), headers)
     } else {
         #[cfg(target_arch = "wasm32")]
         {
             // Relative paths are same-origin URLs in the browser.
-            ByteSource::Http(spec.to_string())
+            ByteSource::Http(spec.to_string(), headers)
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1093,12 +1151,15 @@ fn adopt_session(live: &LiveSession, tileset: &schema::Tileset) {
 async fn open_tileset(
     spec: &str,
     p3dt: Option<P3dtParams>,
+    request_hook: Option<Arc<TileRequestFn>>,
 ) -> Result<(TilesetSource, Box<schema::Tileset>), String> {
+    let headers = request_hook.map(|hook| RequestHeaders::new(spec, hook));
     if let Some(p3dt) = p3dt {
         // Live sessioned endpoint (Google P3DT): keyed, budget-capped,
         // never CAS-cached. The root fetch is the billed "root request".
         let budget = BudgetCounter::new(p3dt.daily_request_cap, Some("p3dt"));
-        let live = Arc::new(LiveSession::new(spec, p3dt.api_key, budget));
+        let live =
+            Arc::new(LiveSession::new(spec, p3dt.api_key, budget).with_request_headers(headers));
         let source = TilesetSource::Live(live.clone());
         let bytes = source
             .read_entry_cached(spec, None)
@@ -1109,27 +1170,13 @@ async fn open_tileset(
         return Ok((source, Box::new(tileset)));
     }
     let source = if is_archive_spec(spec) {
-        let archive = Archive3tz::open(byte_source_for(spec))
+        let archive = Archive3tz::open(byte_source_for(spec, headers))
             .await
             .map_err(|e| format!("open 3tz: {e}"))?;
         TilesetSource::Archive(Arc::new(archive))
     } else {
         // `…/tileset.json` (or a bare base): entries resolve against the base.
-        let base = spec.strip_suffix("tileset.json").unwrap_or(spec);
-        let base = base.trim_end_matches('/');
-        let exploded = if base.starts_with("http://") || base.starts_with("https://") {
-            ExplodedBase::Url(base.to_string())
-        } else {
-            #[cfg(target_arch = "wasm32")]
-            {
-                ExplodedBase::Url(base.to_string())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                ExplodedBase::Dir(base.into())
-            }
-        };
-        TilesetSource::Exploded(exploded)
+        TilesetSource::Exploded(ExplodedBase::for_spec(spec, headers))
     };
     let bytes = source
         .read_entry_cached("tileset.json", None)
@@ -1262,6 +1309,7 @@ fn receive_tiles3d(
                                 rtc_centers: vec![None; n],
                                 copyrights: BTreeSet::new(),
                                 budget_warned: false,
+                                camera: CameraTrack::default(),
                             });
                         }
                         Err(e) => {
@@ -2230,10 +2278,19 @@ fn drive_tiles3d(
     // Host off-thread prepare hook, and the texture hook a failed decode
     // releases its host tokens through. Cloned out of the Res BEFORE
     // `fetch::spawn_io` — the task must not capture the Res. One tuple param:
-    // this system is at bevy's 16-param cap with `points`.
-    hooks: (Res<TilePrepareHook>, Res<TileTextureHook>),
+    // this system is at bevy's 16-param cap with `points`. The real-time
+    // clock rides along for the foveated hold-back, which measures how long
+    // the camera has been still. Real, not virtual, time: the virtual clock
+    // can be paused and clamps long frames. Optional, because an app without
+    // `TimePlugin` has none; the hold-back is then off.
+    hooks: (
+        Res<TilePrepareHook>,
+        Res<TileTextureHook>,
+        Option<Res<Time<bevy::time::Real>>>,
+    ),
 ) {
     let (prepare_hook, texture_hook) = (hooks.0.0.clone(), hooks.1.0.clone());
+    let now_s = hooks.2.as_ref().map(|t| t.elapsed_secs_f64());
     let Tiles3dSets {
         sets,
         frame,
@@ -2284,6 +2341,15 @@ fn drive_tiles3d(
     let fov_y = match proj {
         Projection::Perspective(p) => p.fov as f64,
         _ => std::f64::consts::FRAC_PI_4,
+    };
+    // The foveated cone is sized from the wider field of view, as CesiumJS's
+    // `frustum.fov` is the horizontal one on a landscape screen.
+    let fov_rad = match proj {
+        Projection::Perspective(p) => {
+            let horizontal = 2.0 * ((fov_y * 0.5).tan() * f64::from(p.aspect_ratio)).atan();
+            fov_y.max(horizontal)
+        }
+        _ => fov_y,
     };
     // PHYSICAL pixels, not logical: the tile geometry rasterises at the
     // framebuffer resolution, so SSE must too. On a high-DPI/retina display
@@ -2366,6 +2432,9 @@ fn drive_tiles3d(
     // A wanted tile is spawned-but-not-yet-shown (or still awaiting its respawn
     // budget) somewhere, so the next frame has work to do even if nothing streams.
     let mut pending_respawns = false;
+    // A load could start but is held back for now: once the camera has
+    // stopped, a later frame starts it, so that frame has to run.
+    let mut deferred_waiting = false;
     let mut google_visible = false;
     let mut ground_covering = false;
     let mut compacted_this_frame = false;
@@ -2494,6 +2563,26 @@ fn drive_tiles3d(
             .map(|m| f64::from(m.0))
             .filter(|m| m.is_finite() && *m > 0.0)
             .unwrap_or(1.0);
+        // Camera motion in the set's frame, the units of its tile radii.
+        let moved = set
+            .camera
+            .position
+            .map_or(0.0, |previous| (cam_pos - previous).length());
+        let camera_movement = if moved > 0.0 {
+            moved
+        } else {
+            set.camera.movement
+        };
+        set.camera.position = Some(cam_pos);
+        set.camera.movement = moved;
+        if moved > CAMERA_STILL_MOVEMENT {
+            set.camera.moved_at_s = now_s;
+        }
+        let since_camera_moved_s = now_s.map(|now| {
+            set.camera
+                .moved_at_s
+                .map_or(f64::INFINITY, |at| (now - at).max(0.0))
+        });
         let params = SelectParams {
             cam_pos,
             cam_forward,
@@ -2507,6 +2596,13 @@ fn drive_tiles3d(
                 * sse_mult,
             detail_falloff_m,
             cam_height_m,
+            skip_lod: config.skip_lod,
+            progressive_resolution_height_fraction: config.progressive_resolution_height_fraction,
+            cull_requests_while_moving_multiplier: config.cull_requests_while_moving_multiplier,
+            camera_movement,
+            foveated: config.foveated,
+            fov_rad,
+            since_camera_moved_s,
         };
 
         // Content readiness as the traversal sees it.
@@ -2521,7 +2617,8 @@ fn drive_tiles3d(
                     match slot {
                         TileSlot::Ready { .. } => TileContent::Ready,
                         TileSlot::Failed => TileContent::Failed,
-                        TileSlot::NotLoaded | TileSlot::InFlight { .. } => TileContent::Pending,
+                        TileSlot::NotLoaded => TileContent::Pending,
+                        TileSlot::InFlight { .. } => TileContent::Loading,
                     }
                 }
             })
@@ -2690,7 +2787,23 @@ fn drive_tiles3d(
                 }
                 // Held tiles keep BOTH their entity and their visibility: they
                 // are the coverage a starved tile has not provided yet.
-                (false, Some(_)) if respawnable && !hold[i] => hide.push(i),
+                (false, Some(e)) if respawnable && !hold[i] => {
+                    if sel.ready_waiting[i] {
+                        // Skipping levels: the tile waits for a swap that a
+                        // coarser tile covers meanwhile. It keeps its entity,
+                        // so the swap flips it visible instead of respawning
+                        // every tile of a many-level swap at once, but hidden:
+                        // after a zoom out and back in, it can still be up
+                        // from before, and would draw over the coarser tile.
+                        if let Ok(mut vis) = vis_q.get_mut(e)
+                            && *vis != Visibility::Hidden
+                        {
+                            *vis = Visibility::Hidden;
+                        }
+                    } else {
+                        hide.push(i);
+                    }
+                }
                 (false, _) => {}
             }
         }
@@ -2792,6 +2905,13 @@ fn drive_tiles3d(
                 if tree.nodes[req.tile].content_uri.is_none() {
                     continue;
                 }
+                // Held back (camera moving, or off-centre and the camera
+                // moved too recently): stays wanted, starts on a later frame.
+                // The next frame must run even if nothing else asks for it.
+                if req.deferred {
+                    deferred_waiting = true;
+                    continue;
+                }
                 candidates.push(LoadCandidate {
                     set_idx,
                     set_id: set.id,
@@ -2812,9 +2932,13 @@ fn drive_tiles3d(
         // held tile opens the hole the hold exists to prevent and pays a
         // re-download to close it. Both arms are gated: the grace arm because a
         // long starved motion can outlast `grace_frames`, the overflow arm
-        // because it consults no clock at all.
+        // because it consults no clock at all. `!ready_waiting[i]` for the
+        // same reason when levels are skipped: one swap then spans every final
+        // tile under a coarse ancestor, possibly more than
+        // `max_resident_tiles`, and evicting the ones that arrived first would
+        // re-request them forever while the swap never lands.
         let now = *frame;
-        let evictable = |i: usize| !want_visible[i] && !hold[i];
+        let evictable = |i: usize| !want_visible[i] && !hold[i] && !sel.ready_waiting[i];
         let expired = |seen: u64| now.saturating_sub(seen) > config.grace_frames;
         let mut evict: Vec<usize> = resident
             .iter()
@@ -2958,8 +3082,9 @@ fn drive_tiles3d(
     // Keep the reactive loop awake while content streams (or while a respawn
     // still has to be shown) — without this the idle 200 ms tick would crawl
     // through the decode queue (the same lesson as the host asset loader's
-    // keep-awake while loading).
-    if any_in_flight || pending_respawns {
+    // keep-awake while loading). The same holds for a held-back load, which
+    // starts only on a frame after the camera has stopped.
+    if any_in_flight || pending_respawns || deferred_waiting {
         redraw.write(RequestRedraw);
     }
 }
@@ -3568,7 +3693,11 @@ mod tests {
             id: 1,
             label: "synth".into(),
             tree,
-            source: TilesetSource::Exploded(ExplodedBase::Url("http://x".into())),
+            source: TilesetSource::Exploded(ExplodedBase::Url {
+                base: "http://x".into(),
+                query: None,
+                headers: None,
+            }),
             slots: vec![
                 TileSlot::Ready {
                     entity: None,
@@ -3593,6 +3722,7 @@ mod tests {
             rtc_centers: vec![None; n],
             copyrights: BTreeSet::new(),
             budget_warned: false,
+            camera: CameraTrack::default(),
         });
         (anchor, camera, handles)
     }
@@ -3777,6 +3907,275 @@ mod tests {
             swapped |= parent_up && !children_up;
         }
         assert!(swapped, "the coarsening swap completed");
+    }
+
+    /// Put `tile` of set 0 back in `slot` (never loaded, or in flight): its
+    /// entity is despawned and its cache taken out and returned.
+    fn unload(app: &mut App, tile: usize, slot: TileSlot) -> Vec<CachedItem> {
+        let world = app.world_mut();
+        let (entity, cache) = {
+            let set = &mut world.resource_mut::<Tiles3dSets>().sets[0];
+            let entity = match set.slots[tile] {
+                TileSlot::Ready { entity, .. } => entity,
+                _ => None,
+            };
+            set.slots[tile] = slot;
+            (entity, std::mem::take(&mut set.caches[tile]))
+        };
+        if let Some(e) = entity {
+            world.despawn(e);
+        }
+        cache
+    }
+
+    fn slot(app: &App, tile: usize) -> TileSlot {
+        app.world().resource::<Tiles3dSets>().sets[0].slots[tile]
+    }
+
+    fn clear_redraws(app: &mut App) {
+        app.world_mut()
+            .resource_mut::<bevy::ecs::message::Messages<RequestRedraw>>()
+            .clear();
+    }
+
+    fn redraw_requested(app: &App) -> bool {
+        !app.world()
+            .resource::<bevy::ecs::message::Messages<RequestRedraw>>()
+            .is_empty()
+    }
+
+    /// (b4) Skipping levels: the swap goes from the root straight to the leaves,
+    /// past a level that was never downloaded, and covers every leaf under the
+    /// root. The leaves that arrive first wait, hidden but neither despawned
+    /// nor evicted (here more of them than `max_resident_tiles` allows), and
+    /// the swap still shows exactly one level per frame.
+    #[test]
+    fn skip_lod_swap_keeps_waiting_tiles_and_shows_one_level() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            skip_lod: Some(SkipLod::default()),
+            max_respawns_per_frame: 1,
+            // Nothing is fetched: the test lands tiles itself.
+            halt_new_loads: true,
+            ..test_config()
+        });
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let children = tiles_at_depth(&tree, 1);
+        let leaves = tiles_at_depth(&tree, 2);
+        let late = tree.nodes[children[0]].children.clone();
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 60_000.0),
+        );
+        app.update();
+        app.update();
+        assert_eq!(visible_tiles(&app), vec![0], "root cut first");
+
+        // Up close, the children are 12.9 px but not 16× under the root's
+        // ≈260 px, so they are a skipped level and stay unloaded. Four leaves
+        // are still on their way. Below, more tiles wait than may stay resident.
+        for &c in &children {
+            unload(&mut app, c, TileSlot::NotLoaded);
+        }
+        let late_caches: Vec<Vec<CachedItem>> = late
+            .iter()
+            .map(|&l| unload(&mut app, l, TileSlot::NotLoaded))
+            .collect();
+        app.world_mut()
+            .resource_mut::<Tiles3dConfig>()
+            .max_resident_tiles = 4;
+        move_camera(&mut app, cam, Vec3::new(0.0, 0.0, 600.0));
+        land_tile(
+            &mut app,
+            late[0],
+            vec![plain_prim(content::DecodedMaterial::default())],
+        );
+        for _ in 0..5 {
+            app.update();
+        }
+        assert_eq!(
+            visible_tiles(&app),
+            vec![0],
+            "the root paints until the whole area is ready"
+        );
+        {
+            let set = &app.world().resource::<Tiles3dSets>().sets[0];
+            for l in leaves.iter().filter(|l| !late[1..].contains(l)) {
+                assert!(
+                    matches!(set.slots[*l], TileSlot::Ready { .. }),
+                    "waiting leaf {l} stays resident"
+                );
+            }
+            assert!(
+                matches!(
+                    set.slots[late[0]],
+                    TileSlot::Ready {
+                        entity: Some(_),
+                        ..
+                    }
+                ),
+                "the leaf that landed keeps its hidden entity"
+            );
+        }
+
+        // The last leaves land: the root swaps straight to the leaves.
+        for (&l, cache) in late.iter().zip(late_caches).skip(1) {
+            let set = &mut app.world_mut().resource_mut::<Tiles3dSets>().sets[0];
+            set.slots[l] = TileSlot::Ready {
+                entity: None,
+                bytes: TEST_TILE_BYTES,
+                cpu_bytes: TEST_TILE_BYTES,
+            };
+            set.caches[l] = cache;
+        }
+        let mut swapped = false;
+        for f in 0..40 {
+            app.update();
+            let vis = visible_tiles(&app);
+            let root_up = vis.contains(&0);
+            let leaves_up = leaves.iter().all(|l| vis.contains(l));
+            assert!(
+                !(root_up && leaves.iter().any(|l| vis.contains(l))),
+                "frame {f}: the root co-renders with leaves ({vis:?})"
+            );
+            assert!(root_up || leaves_up, "frame {f}: a hole ({vis:?})");
+            swapped |= leaves_up;
+        }
+        assert!(swapped, "the swap completed inside 40 frames");
+    }
+
+    /// (b5) A waiting tile can still be on screen from before: after a zoom out
+    /// and back in, the selection last frame was the coarse tile, while the
+    /// finer tiles it covered were still up, held for the coarsening swap.
+    /// When a coarser tile then paints their area again, they must go hidden,
+    /// or they would draw over it.
+    #[test]
+    fn skip_lod_hides_a_waiting_tile_left_on_screen() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            skip_lod: Some(SkipLod::default()),
+            halt_new_loads: true,
+            ..test_config()
+        });
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let leaves = tiles_at_depth(&tree, 2);
+        let parent = tree.nodes[leaves[0]].parent.unwrap();
+        let siblings = tree.nodes[parent].children.clone();
+        install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 600.0),
+        );
+        app.update();
+        app.update();
+        assert_eq!(visible_tiles(&app), leaves, "leaf cut first");
+
+        // One leaf is gone, and last frame's selection was coarser, so its
+        // parent swaps in over its three siblings, which are still up. The
+        // parent respawns in the first frame, while its children are held for
+        // it (the accepted one-frame overlap of coarsening); in the second, it
+        // paints on its own.
+        unload(&mut app, siblings[0], TileSlot::NotLoaded);
+        app.world_mut().resource_mut::<Tiles3dSets>().sets[0]
+            .history
+            .rendered
+            .fill(false);
+        app.update();
+        app.update();
+        let vis = visible_tiles(&app);
+        assert!(vis.contains(&parent), "the parent paints ({vis:?})");
+        for s in &siblings[1..] {
+            assert!(!vis.contains(s), "waiting leaf {s} is hidden ({vis:?})");
+            assert!(
+                matches!(
+                    slot(&app, *s),
+                    TileSlot::Ready {
+                        entity: Some(_),
+                        ..
+                    }
+                ),
+                "waiting leaf {s} keeps its entity"
+            );
+        }
+    }
+
+    /// Request culling while the camera moves: a held-back load does not start
+    /// but stays wanted, so one already in flight is not aborted, and the
+    /// reactive loop is asked for the frame that will start it.
+    #[test]
+    fn a_moving_camera_holds_loads_back_without_aborting_them() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            cull_requests_while_moving_multiplier: 60.0,
+            ..test_config()
+        });
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let leaves = tiles_at_depth(&tree, 2);
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 600.0),
+        );
+        app.update();
+        app.update();
+        assert_eq!(visible_tiles(&app), leaves, "leaf cut first");
+
+        // 5 m in a frame: 60 × 5 / 16 m ≥ 1 for a leaf.
+        let (waiting, flying) = (leaves[0], leaves[1]);
+        unload(&mut app, waiting, TileSlot::NotLoaded);
+        move_camera(&mut app, cam, Vec3::new(0.0, 0.0, 605.0));
+        clear_redraws(&mut app);
+        app.update();
+        assert!(
+            matches!(slot(&app, waiting), TileSlot::NotLoaded),
+            "held back, not started"
+        );
+        assert!(redraw_requested(&app), "a later frame is asked for");
+
+        unload(&mut app, flying, TileSlot::InFlight { generation: 777 });
+        move_camera(&mut app, cam, Vec3::new(0.0, 0.0, 610.0));
+        app.update();
+        assert!(
+            matches!(slot(&app, flying), TileSlot::InFlight { generation: 777 }),
+            "still in flight"
+        );
+        assert!(matches!(slot(&app, waiting), TileSlot::NotLoaded));
+    }
+
+    /// The foveated hold-back reads bevy's real-time clock: right after the
+    /// camera moved, a load away from the centre of the view does not start.
+    #[test]
+    fn foveated_holds_back_off_centre_loads_after_a_move() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            skip_lod: Some(SkipLod::default()),
+            foveated: Some(Foveated::default()),
+            ..test_config()
+        });
+        app.insert_resource(Time::<bevy::time::Real>::default());
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let leaves = tiles_at_depth(&tree, 2);
+        // Looking down −Z from 300 m to the side, every leaf lies beyond half
+        // of the 45° field of view.
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(300.0, 0.0, 600.0),
+        );
+        app.update();
+        app.update();
+        assert_eq!(visible_tiles(&app), leaves, "leaf cut first");
+
+        unload(&mut app, leaves[0], TileSlot::NotLoaded);
+        move_camera(&mut app, cam, Vec3::new(301.0, 0.0, 600.0));
+        clear_redraws(&mut app);
+        app.update();
+        assert!(
+            matches!(slot(&app, leaves[0]), TileSlot::NotLoaded),
+            "held back, not started"
+        );
+        assert!(redraw_requested(&app), "a later frame is asked for");
     }
 
     /// (b2b) Cut ENTRY from cache with NOTHING to hold: a footprint that panned
