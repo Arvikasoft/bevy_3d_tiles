@@ -22,10 +22,15 @@
 //!    renders itself instead; the descendants stay in the load queue.
 //!    (Basemap solved this with per-quadrant masks; mesh tiles are opaque
 //!    GLBs, so frame-history kicking is the general mechanism.)
-//! 6. Load priorities — Urgent (camera inside volume), then Normal (current
-//!    cut), then Preload (ancestors of the cut) — recomputed every frame; the
-//!    scheduler in `lib.rs` diffs against in-flight requests and drops the
-//!    ones that fell out of the cut.
+//! 6. Load priorities — Urgent (camera inside volume, or a hole to fill),
+//!    then Progressive (the coarse view, when enabled), Descend (refinement
+//!    frontier), Normal (current cut), then Preload (ancestors of the cut) —
+//!    recomputed every frame; the scheduler in `lib.rs` diffs against
+//!    in-flight requests and drops the ones that fell out of the cut.
+//! 7. Optional CesiumJS request policies, all off by default (see
+//!    [`SelectParams`]): skipping levels of detail ([`SkipLod`]), the coarse
+//!    view first, no requests for small tiles while the camera moves, and the
+//!    centre of the view first ([`Foveated`]).
 //!
 //! Everything here is pure data + math (no ECS, no IO) so the decision logic
 //! is unit-tested without rendering.
@@ -367,6 +372,79 @@ fn build_node(
 
 // ── Per-frame selection ──────────────────────────────────────────────────────
 
+/// CesiumJS's skipping of levels of detail (`skipLevelOfDetail`). Once a
+/// tile's screen-space error is below [`base_sse_px`](Self::base_sse_px), the
+/// traversal loads only the descendants whose error is
+/// [`skip_sse_factor`](Self::skip_sse_factor) times smaller than that of the
+/// nearest ancestor with content, and that sit more than
+/// [`skip_levels`](Self::skip_levels) levels below it. The content of the
+/// levels in between is never downloaded. The tiles where refinement stops
+/// always load.
+///
+/// One difference from CesiumJS: a tile without content of its own (a grafted
+/// external tileset, a structural interior) passes its parent's reference on,
+/// where CesiumJS makes it the reference. CesiumJS draws each finer tile over
+/// its loaded ancestor as soon as it arrives. This crate shows one level at a
+/// time and swaps only when the whole area is ready, and photorealistic
+/// tilesets nest an external tileset every few levels. Resetting the
+/// reference there would leave no intermediate level between the coarse base
+/// levels and the final ones, so the coarse stand-in would stay on screen far
+/// longer.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkipLod {
+    /// CesiumJS `baseScreenSpaceError` (px): every tile whose error is above
+    /// this, or above the refine threshold when that is larger, loads level
+    /// by level. Default 1024.
+    pub base_sse_px: f64,
+    /// CesiumJS `skipScreenSpaceErrorFactor`. Default 16.
+    pub skip_sse_factor: f64,
+    /// CesiumJS `skipLevels`: the levels skipped at least. Default 1.
+    pub skip_levels: u32,
+}
+
+impl Default for SkipLod {
+    /// CesiumJS's defaults.
+    fn default() -> Self {
+        Self {
+            base_sse_px: 1024.0,
+            skip_sse_factor: 16.0,
+            skip_levels: 1,
+        }
+    }
+}
+
+/// CesiumJS's foveated screen-space error (`foveatedScreenSpaceError`): loads
+/// away from the centre of the view sort after the others, and do not start
+/// until the camera has been still for [`time_delay_s`](Self::time_delay_s).
+/// As in CesiumJS it applies to replaced tiles only while levels are skipped
+/// ([`SkipLod`]), never to the coarse view's tiles, and always to additive
+/// tiles.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Foveated {
+    /// CesiumJS `foveatedConeSize`: the share of the view, measured from its
+    /// centre, whose tiles are never held back. 0 to 1; 1 turns the rule off.
+    /// Default 0.1.
+    pub cone_size: f64,
+    /// CesiumJS `foveatedMinimumScreenSpaceErrorRelaxation` (px). Just outside
+    /// the cone, a tile whose error is below the refine threshold minus this
+    /// is not held back; that bound falls linearly to 0 at the edge of the
+    /// view. Default 0.
+    pub min_relaxation_px: f64,
+    /// CesiumJS `foveatedTimeDelay` (seconds). Default 0.2.
+    pub time_delay_s: f64,
+}
+
+impl Default for Foveated {
+    /// CesiumJS's defaults.
+    fn default() -> Self {
+        Self {
+            cone_size: 0.1,
+            min_relaxation_px: 0.0,
+            time_delay_s: 0.2,
+        }
+    }
+}
+
 /// Camera-derived parameters for one selection pass.
 #[derive(Debug, Clone, Copy)]
 pub struct SelectParams {
@@ -390,6 +468,38 @@ pub struct SelectParams {
     /// coarsens the view (only reaching toward the horizon does). `0` for
     /// non-globe sets, where the falloff measures raw distance as before.
     pub cam_height_m: f64,
+    /// Skip levels of detail ([`SkipLod`]); `None` loads every level.
+    pub skip_lod: Option<SkipLod>,
+    /// CesiumJS `progressiveResolutionHeightFraction`: the tiles a screen this
+    /// fraction as tall would need (a coarse but complete view) load at
+    /// [`Priority::Progressive`], ahead of the rest. Values outside (0, 0.5]
+    /// turn it off, as in CesiumJS.
+    pub progressive_resolution_height_fraction: f64,
+    /// CesiumJS `cullRequestsWhileMovingMultiplier`: a load is
+    /// [deferred](LoadRequest::deferred) while `multiplier × camera_movement /
+    /// max(2 × tile radius, 1) ≥ 1`, so small tiles wait during a camera
+    /// flight while large ones still load. `0` turns it off.
+    pub cull_requests_while_moving_multiplier: f64,
+    /// How far the camera moved since the previous frame, in this tileset's
+    /// frame. The caller passes the previous frame's movement when this
+    /// frame's is 0, as CesiumJS does.
+    pub camera_movement: f64,
+    /// Hold back loads away from the centre of the view ([`Foveated`]).
+    pub foveated: Option<Foveated>,
+    /// The wider of the camera's vertical and horizontal fields of view
+    /// (radians), the angle CesiumJS sizes the foveated cone from.
+    pub fov_rad: f64,
+    /// Seconds since the camera last moved; `None` without a clock, which
+    /// turns the foveated hold-back off.
+    pub since_camera_moved_s: Option<f64>,
+}
+
+impl SelectParams {
+    /// The coarse view's height fraction, when it is in CesiumJS's valid range.
+    fn progressive_fraction(&self) -> Option<f64> {
+        let f = self.progressive_resolution_height_fraction;
+        (f > 0.0 && f <= 0.5).then_some(f)
+    }
 }
 
 /// Screen-space error of a tile with geometric error `ge` at `dist` metres.
@@ -402,12 +512,19 @@ pub fn screen_space_error(ge: f64, dist: f64, k_px: f64) -> f64 {
     }
 }
 
-/// Load-priority tiers, highest first. `Ord`: `Urgent < Descend < Normal <
-/// Preload` so an ascending sort puts the most important requests first.
+/// Load-priority tiers, highest first. `Ord`: `Urgent < Progressive < Descend
+/// < Normal < Preload` so an ascending sort puts the most important requests
+/// first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
     /// Camera inside the tile's bounding volume.
     Urgent,
+    /// Part of the coarse view (CesiumJS's progressive resolution, see
+    /// [`SelectParams::progressive_resolution_height_fraction`]): a tile the
+    /// coarse view refines through, or one where it stops. Loading these
+    /// first completes a coarse view of the whole screen before any area
+    /// refines to full detail.
+    Progressive,
     /// Refinement frontier: a childless tile the camera still wants finer than.
     /// Loading it either grafts a deeper subtree (descending toward sharp) or
     /// paints the best-available coarse content there — so ranking it above
@@ -427,6 +544,14 @@ pub struct LoadRequest {
     /// Tie-break within a tier: distance weighted toward screen center
     /// (smaller = sooner).
     pub key: f64,
+    /// Not to be started this frame: the camera moves too fast for the tile's
+    /// size ([`SelectParams::cull_requests_while_moving_multiplier`]), or the
+    /// tile is [off-centre](Self::off_centre) and the camera moved too
+    /// recently. The load stays wanted, so one already in flight goes on.
+    pub deferred: bool,
+    /// Away from the centre of the view ([`Foveated`]): sorts after the other
+    /// loads of its tier.
+    pub off_centre: bool,
 }
 
 /// Result of one selection pass.
@@ -447,6 +572,12 @@ pub struct Selection {
     /// genuine traversal HOLE: some on-screen area has no Ready tile to render
     /// (vs. a render-side problem where `covered` is true but pixels are wrong).
     pub covered: bool,
+    /// Skipping levels only ([`SelectParams::skip_lod`]): Ready tiles where
+    /// refinement stops that are not rendered this frame, because a coarser
+    /// tile paints their area until the rest of it arrives. One such swap can
+    /// span many levels and many tiles, so the caller keeps these resident
+    /// and spawned until it lands.
+    pub ready_waiting: Vec<bool>,
 }
 
 /// Frame history needed by zoom-out protection + kicking.
@@ -478,8 +609,12 @@ impl History {
 pub enum TileContent {
     /// No content URI — an interior/grouping tile; nothing to load or draw.
     None,
-    /// Content exists but isn't displayable yet (not requested or in flight).
+    /// Content exists but isn't displayable yet, and is not known to be in
+    /// flight.
     Pending,
+    /// Content requested and in flight; not displayable yet either. Skipping
+    /// levels keeps such a tile wanted, so a zoom does not abort it halfway.
+    Loading,
     /// Content decoded + spawned; can be made visible this frame.
     Ready,
     /// Terminal decode/fetch failure — never displayable, never re-queued.
@@ -490,11 +625,11 @@ impl TileContent {
     /// "Nothing further to wait for": ready, content-free, or terminally
     /// failed. The coverage test for kicking.
     fn settled(self) -> bool {
-        !matches!(self, TileContent::Pending)
+        !self.loadable()
     }
 
     fn loadable(self) -> bool {
-        matches!(self, TileContent::Pending)
+        matches!(self, TileContent::Pending | TileContent::Loading)
     }
 }
 
@@ -511,6 +646,58 @@ struct VisitOut {
     covered: bool,
     /// Some tile of the selected subtree cut was rendered last frame.
     any_rendered_last: bool,
+}
+
+/// What a tile passes down to its children during one pass.
+#[derive(Debug, Clone, Copy)]
+struct Inherit {
+    /// Skipping levels: the nearest ancestor with content that is Ready, in
+    /// flight, or requested in this pass, as `(screen-space error, depth)`.
+    /// Tiles without content, and failed ones, pass their parent's on (see
+    /// [`SkipLod`] for why that departs from CesiumJS).
+    anchor: Option<(f64, u32)>,
+    /// The parent's screen-space error, which the foveated rule uses for a
+    /// tile whose own error is 0, as CesiumJS does.
+    parent_sse: Option<f64>,
+    /// The parent belongs to the coarse view: its error on the coarse view's
+    /// shorter screen is still above its threshold.
+    parent_in_coarse_view: bool,
+    /// The parent refines by its own error (or has no content to show). A
+    /// tile under it where refinement stops is the natural end of the cut.
+    parent_refines: bool,
+    /// Skipping levels, zooming out: a tile above is loading as the new end of
+    /// the cut, so the tiles below it, which were skipped on the way in, load
+    /// nothing and only keep showing what is already Ready.
+    zoom_out_above: bool,
+}
+
+impl Inherit {
+    const ROOT: Inherit = Inherit {
+        anchor: None,
+        parent_sse: None,
+        parent_in_coarse_view: false,
+        parent_refines: true,
+        zoom_out_above: false,
+    };
+}
+
+/// Per-tile working state of one pass, beside the public [`Selection`].
+struct Scratch {
+    /// The tile's load may not start this frame ([`LoadRequest::deferred`]).
+    deferred: Vec<bool>,
+    /// The tile is away from the centre of the view
+    /// ([`LoadRequest::off_centre`]).
+    off_centre: Vec<bool>,
+    /// The skip rule wants the tile's content; always true when levels are not
+    /// skipped. The Preload pass loads only such ancestors.
+    skip_wanted: Vec<bool>,
+    /// Skipping levels: hole fills, as `(tile, load key)`. A skipped tile on a
+    /// path that nothing paints records itself here, replacing the ones
+    /// recorded below it, so each such path keeps only its shallowest tile
+    /// that can load. A tile that cannot load passes them on. A tile above
+    /// either loads them Urgent (when nothing else will paint that area) or
+    /// drops them (when it paints the area itself).
+    holes: Vec<(usize, f64)>,
 }
 
 /// Run one selection pass. `content[i]` mirrors `tree.nodes[i]`;
@@ -530,6 +717,7 @@ pub fn select<F: Fn(usize) -> bool>(
         refined: vec![false; n],
         touched: vec![false; n],
         covered: false,
+        ready_waiting: vec![false; n],
     };
     if n == 0 {
         return sel;
@@ -541,7 +729,20 @@ pub fn select<F: Fn(usize) -> bool>(
         culled,
         params,
     };
-    sel.covered = visit(&ctx, 0, &mut sel).covered;
+    let mut scratch = Scratch {
+        deferred: vec![false; n],
+        off_centre: vec![false; n],
+        skip_wanted: vec![true; n],
+        holes: Vec::new(),
+    };
+    sel.covered = visit(&ctx, 0, &mut sel, &mut scratch, Inherit::ROOT).covered;
+    // Nothing paints part of the view at all: load the hole fills now.
+    if !sel.covered {
+        flush_holes(&mut sel, &mut scratch, 0);
+    }
+    for &t in &sel.render {
+        sel.ready_waiting[t] = false;
+    }
 
     // Preload tier: ancestors of the rendered cut that have unloaded content.
     // REPLACE refinement means a loaded ancestor gives instant zoom-out (and a
@@ -549,6 +750,7 @@ pub fn select<F: Fn(usize) -> bool>(
     // EVERY ancestor is marked touched (not just loadable ones): a READY
     // parent chain must stay resident, or kicks land on a much coarser
     // ancestor and the view collapses several levels while children stream.
+    // When levels are skipped, only the ancestors the skip rule wants load.
     let mut queued = vec![false; n];
     for req in &sel.loads {
         queued[req.tile] = true;
@@ -557,13 +759,15 @@ pub fn select<F: Fn(usize) -> bool>(
         let mut at = tree.nodes[sel.render[i]].parent;
         while let Some(p) = at {
             sel.touched[p] = true;
-            if ctx.content[p].loadable() && !queued[p] {
+            if ctx.content[p].loadable() && !queued[p] && scratch.skip_wanted[p] {
                 queued[p] = true;
                 let dist = tree.nodes[p].volume.distance_to(params.cam_pos);
                 sel.loads.push(LoadRequest {
                     tile: p,
                     priority: Priority::Preload,
                     key: load_key(&ctx, p, dist),
+                    deferred: scratch.deferred[p],
+                    off_centre: scratch.off_centre[p],
                 });
             }
             at = tree.nodes[p].parent;
@@ -571,11 +775,25 @@ pub fn select<F: Fn(usize) -> bool>(
     }
 
     sel.loads.sort_by(|a, b| {
-        (a.priority, a.key)
-            .partial_cmp(&(b.priority, b.key))
+        (a.priority, a.off_centre, a.key)
+            .partial_cmp(&(b.priority, b.off_centre, b.key))
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     sel
+}
+
+/// Load the hole fills recorded since `mark` at Urgent priority, and forget
+/// them.
+fn flush_holes(sel: &mut Selection, scratch: &mut Scratch, mark: usize) {
+    for (tile, key) in scratch.holes.drain(mark..) {
+        sel.loads.push(LoadRequest {
+            tile,
+            priority: Priority::Urgent,
+            key,
+            deferred: scratch.deferred[tile],
+            off_centre: scratch.off_centre[tile],
+        });
+    }
 }
 
 /// Priority tie-break key: distance, weighted away from the screen edge —
@@ -596,10 +814,22 @@ fn load_key<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, tile: usize, dist: f64) -> f
     dist * (2.0 - cos)
 }
 
-fn push_load<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, sel: &mut Selection, tile: usize, dist: f64) {
+/// Queue `tile`'s load when it has content still to come. `progressive` puts
+/// a load that would be Normal in the coarse view's tier instead; the Descend
+/// upgrade in `visit` only touches Normal loads, so it leaves that alone.
+fn push_load<F: Fn(usize) -> bool>(
+    ctx: &Ctx<'_, F>,
+    sel: &mut Selection,
+    scratch: &Scratch,
+    tile: usize,
+    dist: f64,
+    progressive: bool,
+) {
     if ctx.content[tile].loadable() {
         let priority = if dist <= INSIDE_EPS {
             Priority::Urgent
+        } else if progressive {
+            Priority::Progressive
         } else {
             Priority::Normal
         };
@@ -607,11 +837,88 @@ fn push_load<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, sel: &mut Selection, tile: 
             tile,
             priority,
             key: load_key(ctx, tile, dist),
+            deferred: scratch.deferred[tile],
+            off_centre: scratch.off_centre[tile],
         });
     }
 }
 
-fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) -> VisitOut {
+/// `(deferred, off_centre)` for a tile's load: CesiumJS's request culling
+/// while the camera moves, and its foveated hold-back.
+fn request_flags<F: Fn(usize) -> bool>(
+    ctx: &Ctx<'_, F>,
+    node: &TileNode,
+    sse: f64,
+    threshold: f64,
+    progressive: bool,
+    parent_sse: Option<f64>,
+) -> (bool, bool) {
+    let p = &ctx.params;
+    let (center, radius) = node.volume.bounding_sphere();
+    let moving = p.cull_requests_while_moving_multiplier > 0.0
+        && p.cull_requests_while_moving_multiplier * p.camera_movement / (2.0 * radius).max(1.0)
+            >= 1.0;
+    let Some(foveated) = p.foveated else {
+        return (moving, false);
+    };
+    let applies = node.refine == Refine::Add || (p.skip_lod.is_some() && !progressive);
+    let off_centre =
+        applies && foveated_off_centre(p, &foveated, center, radius, sse, threshold, parent_sse);
+    let recently_moved = p
+        .since_camera_moved_s
+        .is_some_and(|s| s < foveated.time_delay_s);
+    (moving || (off_centre && recently_moved), off_centre)
+}
+
+/// CesiumJS's `isPriorityDeferred` for one tile: away from the view's centre
+/// by more than the cone, with an error above a bound that falls from the
+/// threshold (less the minimum relaxation) at the cone's edge to 0 at the
+/// view's edge.
+fn foveated_off_centre(
+    p: &SelectParams,
+    foveated: &Foveated,
+    center: DVec3,
+    radius: f64,
+    sse: f64,
+    threshold: f64,
+    parent_sse: Option<f64>,
+) -> bool {
+    if foveated.cone_size >= 1.0 {
+        return false;
+    }
+    // 1 − |cos| of the angle between the view axis and the sphere's point
+    // nearest to it; 0 when the axis passes through the sphere.
+    let forward = p.cam_forward;
+    let depth = (center - p.cam_pos).dot(forward);
+    let to_axis = p.cam_pos + forward * depth - center;
+    let off_axis = to_axis.length();
+    let factor = if off_axis > radius {
+        let nearest = center + to_axis / off_axis * radius;
+        1.0 - forward.dot((nearest - p.cam_pos).normalize_or_zero()).abs()
+    } else {
+        0.0
+    };
+    let max_factor = 1.0 - (p.fov_rad * 0.5).cos();
+    let cone = foveated.cone_size.max(0.0) * max_factor;
+    if factor <= cone {
+        return false;
+    }
+    let t = ((factor - cone) / (max_factor - cone)).clamp(0.0, 1.0);
+    let relaxation = foveated.min_relaxation_px + (threshold - foveated.min_relaxation_px) * t;
+    let sse = match parent_sse {
+        Some(parent) if sse == 0.0 => parent * 0.5,
+        _ => sse,
+    };
+    threshold - relaxation <= sse
+}
+
+fn visit<F: Fn(usize) -> bool>(
+    ctx: &Ctx<'_, F>,
+    i: usize,
+    sel: &mut Selection,
+    scratch: &mut Scratch,
+    inh: Inherit,
+) -> VisitOut {
     let node = &ctx.tree.nodes[i];
     sel.touched[i] = true;
 
@@ -656,23 +963,83 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     // tileset was grafted away), so stopping per SSE would paint a hole.
     // (Distance falloff can't stop here, but the content-bearing parent that
     // led here was already distance-gated, so far interiors are never reached.)
-    let mut wants_refine =
-        !node.children.is_empty() && (sse > threshold || node.content_uri.is_none());
+    let refines = !node.children.is_empty() && (sse > threshold || node.content_uri.is_none());
+    let mut wants_refine = refines;
+    let content = ctx.content[i];
+    let skip = ctx.params.skip_lod;
+
+    // The coarse view (CesiumJS's progressive resolution): the error on a
+    // screen `fraction` as tall is `sse × fraction`, since the error grows
+    // with the viewport height. Tiles the coarse view refines through, and
+    // those where it stops, load first.
+    let fraction = ctx.params.progressive_fraction();
+    let in_coarse_view = fraction.is_some_and(|f| sse * f > threshold);
+    let coarse_view_leaf = fraction.is_some() && !in_coarse_view && inh.parent_in_coarse_view;
+    let progressive = in_coarse_view || coarse_view_leaf;
+
+    let (deferred, off_centre) =
+        request_flags(ctx, node, sse, threshold, progressive, inh.parent_sse);
+    scratch.deferred[i] = deferred;
+    scratch.off_centre[i] = off_centre;
+
+    // Skipping levels ([`SkipLod`]), decided on entry because the children
+    // take this tile as their anchor when it is wanted. A replaced tile with
+    // content is wanted when it is a base level (no anchor yet, or an error
+    // above the base), when it is far enough below its anchor, when it is
+    // where the coarse view stops (so it paints while the rest loads), or
+    // when it is already in flight (so a zoom does not abort it halfway).
+    let mut skip_wanted = match (skip, inh.anchor) {
+        _ if inh.zoom_out_above => false,
+        (Some(s), Some((anchor_sse, anchor_depth)))
+            if node.refine == Refine::Replace && node.content_uri.is_some() =>
+        {
+            sse > s.base_sse_px.max(threshold)
+                || (sse < anchor_sse / s.skip_sse_factor
+                    && node.depth > anchor_depth + s.skip_levels)
+                || coarse_view_leaf
+                || content == TileContent::Loading
+        }
+        _ => true,
+    };
+
     // Zoom-out protection: this tile became the desired cut but its
     // content isn't here yet — keep refining (descendants stay visible) while
-    // the coarser content loads.
-    if !wants_refine
-        && !node.children.is_empty()
-        && ctx.history.refined[i]
-        && !ctx.content[i].settled()
-    {
+    // the coarser content loads. When levels are skipped, the tiles below the
+    // new end of the cut were mostly skipped on the way in, and every one of
+    // them refined last frame: only the tile where refinement now stops by
+    // its own error loads, and nothing below it.
+    let mut zoom_out_here = false;
+    if !wants_refine && !node.children.is_empty() && ctx.history.refined[i] && !content.settled() {
         wants_refine = true;
-        push_load(ctx, sel, i, dist);
+        if skip.is_none() {
+            push_load(ctx, sel, scratch, i, dist, progressive);
+        } else if inh.parent_refines && !inh.zoom_out_above {
+            skip_wanted = true;
+            zoom_out_here = true;
+            push_load(ctx, sel, scratch, i, dist, progressive);
+        }
     }
+    scratch.skip_wanted[i] = skip_wanted;
+
+    let anchor = match content {
+        _ if skip.is_none() || node.content_uri.is_none() => inh.anchor,
+        TileContent::Ready | TileContent::Loading => Some((sse, node.depth)),
+        TileContent::Pending if skip_wanted && !deferred => Some((sse, node.depth)),
+        _ => inh.anchor,
+    };
+    let child = Inherit {
+        anchor,
+        parent_sse: Some(sse),
+        parent_in_coarse_view: in_coarse_view,
+        parent_refines: refines,
+        zoom_out_above: inh.zoom_out_above || zoom_out_here,
+    };
 
     if !wants_refine {
         // Render this tile (leaves always land here).
-        push_load(ctx, sel, i, dist);
+        if !inh.zoom_out_above {
+            push_load(ctx, sel, scratch, i, dist, progressive);
+        }
         // Refinement frontier: a childless tile the camera still wants finer
         // than is the edge we descend from. Upgrade its load to `Descend` so
         // the tree extends toward the view (and the nearest detail paints)
@@ -685,11 +1052,15 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
         {
             req.priority = Priority::Descend;
         }
-        if ctx.content[i] == TileContent::Ready {
+        if content == TileContent::Ready {
             sel.render.push(i);
+            // `select` clears this again for the tiles that stay rendered.
+            if skip.is_some() {
+                sel.ready_waiting[i] = true;
+            }
         }
         return VisitOut {
-            covered: ctx.content[i].settled(),
+            covered: content.settled(),
             any_rendered_last: ctx.history.rendered[i],
         };
     }
@@ -699,32 +1070,39 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     if node.refine == Refine::Add {
         // Additive refinement: the parent renders alongside its children —
         // no replacement, so no kicking either.
-        push_load(ctx, sel, i, dist);
-        if ctx.content[i] == TileContent::Ready {
+        if !inh.zoom_out_above {
+            push_load(ctx, sel, scratch, i, dist, progressive);
+        }
+        if content == TileContent::Ready {
             sel.render.push(i);
         }
+        let holes = scratch.holes.len();
         let mut any_last = ctx.history.rendered[i];
         for &c in &node.children {
             if (ctx.culled)(c) {
                 continue;
             }
-            any_last |= visit(ctx, c, sel).any_rendered_last;
+            any_last |= visit(ctx, c, sel, scratch, child).any_rendered_last;
         }
+        // An additive tile does not stand in for its children, so no tile
+        // above fills a hole they leave: load the hole fills now.
+        flush_holes(sel, scratch, holes);
         return VisitOut {
-            covered: ctx.content[i].settled(),
+            covered: content.settled(),
             any_rendered_last: any_last,
         };
     }
 
     // REPLACE refinement.
     let checkpoint = sel.render.len();
+    let holes = scratch.holes.len();
     let mut all_covered = true;
     let mut any_last = false;
     for &c in &node.children {
         if (ctx.culled)(c) {
             continue;
         }
-        let v = visit(ctx, c, sel);
+        let v = visit(ctx, c, sel, scratch, child);
         all_covered &= v.covered;
         any_last |= v.any_rendered_last;
     }
@@ -747,8 +1125,15 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     //    contentless graft-interiors and collapse every on-screen sibling to
     //    coarse (the live "spin → everything blinks coarse" finding). MUST run
     //    before the atomic swap, or a Ready ancestor wins and wipes the cut.
+    //    When levels are skipped, the area that just came into view has no
+    //    such backstop below it, since the tiles between were skipped: its
+    //    hole fill loads now, or that area stays empty until every final tile
+    //    in it has arrived.
     if any_last {
-        push_load(ctx, sel, i, dist);
+        if skip_wanted && !inh.zoom_out_above {
+            push_load(ctx, sel, scratch, i, dist, progressive);
+        }
+        flush_holes(sel, scratch, holes);
         return VisitOut {
             covered: true,
             any_rendered_last: true,
@@ -758,9 +1143,10 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     //    coarse tile) and it's renderable → ATOMIC SWAP: paint this tile's own
     //    content in place of the partial cut below. Coarse-first, never an
     //    overlap (coarse sits ABOVE fine and occludes it), never a hole.
-    if ctx.content[i] == TileContent::Ready {
+    if content == TileContent::Ready {
         sel.render.truncate(checkpoint);
         sel.render.push(i);
+        scratch.holes.truncate(holes);
         return VisitOut {
             covered: true,
             any_rendered_last: ctx.history.rendered[i],
@@ -777,13 +1163,26 @@ fn visit<F: Fn(usize) -> bool>(ctx: &Ctx<'_, F>, i: usize, sel: &mut Selection) 
     //    fills coarse-first and refines on top instead of holing. Every tile on
     //    the uncovered ancestor path lands here, so the SHALLOWEST loadable one
     //    (the quickest, smallest coarse tile) paints the footprint first.
+    //    When levels are skipped, a tile the skip rule passes over is not
+    //    loaded here; it becomes the path's hole fill instead, which a tile
+    //    above loads only if nothing else will paint this area. A tile that
+    //    cannot load (no content, or failed) passes the hole fills below it
+    //    up instead, or the area would wait for every final tile in it.
     sel.render.truncate(checkpoint);
-    if ctx.content[i].loadable() {
-        sel.loads.push(LoadRequest {
-            tile: i,
-            priority: Priority::Urgent,
-            key: load_key(ctx, i, dist),
-        });
+    if content.loadable() && !inh.zoom_out_above {
+        scratch.holes.truncate(holes);
+        let key = load_key(ctx, i, dist);
+        if skip_wanted {
+            sel.loads.push(LoadRequest {
+                tile: i,
+                priority: Priority::Urgent,
+                key,
+                deferred,
+                off_centre,
+            });
+        } else {
+            scratch.holes.push((i, key));
+        }
     }
     VisitOut {
         covered: false,
@@ -811,6 +1210,13 @@ mod tests {
             // falloff has its own dedicated test below.
             detail_falloff_m: 0.0,
             cam_height_m: 0.0,
+            skip_lod: None,
+            progressive_resolution_height_fraction: 0.0,
+            cull_requests_while_moving_multiplier: 0.0,
+            camera_movement: 0.0,
+            foveated: None,
+            fov_rad: 45f64.to_radians(),
+            since_camera_moved_s: None,
         }
     }
 
@@ -1671,5 +2077,543 @@ mod tests {
         let map = tree.retain(&[true, true]);
         assert_eq!(map, vec![0, 1]);
         assert_eq!(tree.len(), 2);
+    }
+
+    // ── CesiumJS's request policies ──────────────────────────────────────────
+
+    /// Where the camera looks at [`chain`] from: 1000 m up the Z axis.
+    const CHAIN_CAM: DVec3 = DVec3::new(0.0, 0.0, 1000.0);
+
+    /// Nine nested tiles in a chain, depth 0 to 8, centred at the origin,
+    /// REPLACE, all with content. The geometric error starts at 2048 and the
+    /// radius at 100, both halving per level, as photorealistic tilesets
+    /// roughly do. The radii shrink, so the distance from [`CHAIN_CAM`] grows a
+    /// little per level and the errors drop slightly more than 2× per level:
+    /// about 2967, 1405, 685, 338, 168, 83.7, 41.8, 20.9 and 10.4 px. None sits
+    /// on the 1024 px base or exactly 16× below another, so rounding never
+    /// decides the skip rule's strict comparisons. The cut ends at depth 8.
+    fn chain() -> TileTree {
+        let mut tree = TileTree::default();
+        for depth in 0..9u32 {
+            let i = depth as usize;
+            tree.nodes.push(TileNode {
+                parent: i.checked_sub(1),
+                children: vec![],
+                depth,
+                geometric_error: 2048.0 / f64::from(1u32 << depth),
+                refine: Refine::Replace,
+                content_uri: Some(format!("d{depth}.glb")),
+                volume: sphere(DVec3::ZERO, 100.0 / f64::from(1u32 << depth)),
+                world_from_content: DMat4::IDENTITY,
+                world_from_tile: DMat4::IDENTITY,
+            });
+            if i > 0 {
+                tree.nodes[i - 1].children.push(i);
+            }
+        }
+        tree
+    }
+
+    /// Content as a fresh set has it: Pending where there is content.
+    fn fresh(tree: &TileTree) -> Vec<TileContent> {
+        tree.nodes
+            .iter()
+            .map(|node| match node.content_uri {
+                Some(_) => TileContent::Pending,
+                None => TileContent::None,
+            })
+            .collect()
+    }
+
+    fn no_history(n: usize) -> History {
+        History {
+            rendered: vec![false; n],
+            refined: vec![false; n],
+        }
+    }
+
+    fn skip_params(cam: DVec3) -> SelectParams {
+        SelectParams {
+            skip_lod: Some(SkipLod::default()),
+            ..params(cam)
+        }
+    }
+
+    /// The tiles a selection wants loaded, sorted, each once.
+    fn loaded(sel: &Selection) -> Vec<usize> {
+        let mut tiles: Vec<usize> = sel.loads.iter().map(|r| r.tile).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        tiles
+    }
+
+    fn load_of(sel: &Selection, tile: usize) -> LoadRequest {
+        *sel.loads
+            .iter()
+            .find(|r| r.tile == tile)
+            .unwrap_or_else(|| panic!("tile {tile} is not loaded: {:?}", sel.loads))
+    }
+
+    #[test]
+    fn skip_lod_loads_the_base_one_level_16_times_finer_and_the_cut() {
+        let tree = chain();
+        let content = fresh(&tree);
+        let history = no_history(tree.len());
+
+        let every = select(&tree, &content, &history, &no_cull, params(CHAIN_CAM));
+        assert_eq!(loaded(&every), (0..=8).collect::<Vec<_>>(), "every level");
+
+        // Depths 0 and 1 are above the 1024 px base. Depth 5 is the first
+        // level more than one below depth 1 with a 16× smaller error. Depth 8
+        // is where the cut ends.
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        assert_eq!(loaded(&sel), vec![0, 1, 5, 8]);
+        for tile in [0, 1, 5] {
+            assert_eq!(
+                load_of(&sel, tile).priority,
+                Priority::Urgent,
+                "tile {tile}"
+            );
+        }
+    }
+
+    /// External tilesets nest every few levels in photorealistic tilesets. A
+    /// grafted tile has no content and passes the skip rule's reference on, so
+    /// the levels it skips are counted across it.
+    #[test]
+    fn skip_lod_counts_levels_across_tiles_without_content() {
+        let mut tree = chain();
+        for i in [3, 6] {
+            tree.nodes[i].content_uri = None;
+        }
+        let content = fresh(&tree);
+        let history = no_history(tree.len());
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        assert_eq!(loaded(&sel), vec![0, 1, 5, 8]);
+
+        // A contentless root passes no reference on: the first tile with
+        // content is a base level, and loads Urgent with nothing else painted.
+        let mut tree = chain();
+        tree.nodes[0].content_uri = None;
+        let content = fresh(&tree);
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        assert!(sel.render.is_empty());
+        assert_eq!(load_of(&sel, 1).priority, Priority::Urgent);
+        assert_eq!(loaded(&sel), vec![1, 5, 8]);
+    }
+
+    #[test]
+    fn skip_lod_shows_the_coarse_level_until_the_final_one_is_ready() {
+        let tree = chain();
+        let mut content = fresh(&tree);
+        content[1] = TileContent::Ready;
+        content[8] = TileContent::Pending;
+        let history = no_history(tree.len());
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        assert_eq!(sel.render, vec![1], "one level on screen, no hole");
+        // The root above the painting tile is zoom-out insurance, as without
+        // skipping.
+        assert_eq!(load_of(&sel, 0).priority, Priority::Preload);
+        assert_eq!(loaded(&sel), vec![0, 5, 8]);
+    }
+
+    /// `tree` (a [`chain`]) after the camera turned: a sibling of tile 2 under
+    /// the Ready tile 1 was on screen last frame, and the chain below tile 1
+    /// is new to the view and has not arrived. Returns the tree, its content,
+    /// its history and the sibling.
+    fn turned_into_view(mut tree: TileTree) -> (TileTree, Vec<TileContent>, History, usize) {
+        // A sibling of depth 2 that was on screen last frame.
+        let shown = tree.len();
+        tree.nodes.push(TileNode {
+            parent: Some(1),
+            children: vec![],
+            depth: 2,
+            geometric_error: 0.0,
+            refine: Refine::Replace,
+            content_uri: Some("shown.glb".into()),
+            volume: sphere(DVec3::new(40.0, 0.0, 0.0), 10.0),
+            world_from_content: DMat4::IDENTITY,
+            world_from_tile: DMat4::IDENTITY,
+        });
+        tree.nodes[1].children.push(shown);
+        let mut content = fresh(&tree);
+        content[1] = TileContent::Ready;
+        content[shown] = TileContent::Ready;
+        let mut history = no_history(tree.len());
+        history.rendered[shown] = true;
+        (tree, content, history, shown)
+    }
+
+    /// Turning the camera brings in an area whose finer tiles were never on
+    /// screen, under a tile whose other children were. That tile keeps its
+    /// children, so it does not paint the new area; without a hole fill, the
+    /// area would stay empty until every final tile in it arrived.
+    #[test]
+    fn skip_lod_fills_an_area_that_comes_into_view_with_its_shallowest_tile() {
+        let (tree, content, history, shown) = turned_into_view(chain());
+
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        assert_eq!(sel.render, vec![shown], "what was on screen stays");
+        assert_eq!(
+            load_of(&sel, 2).priority,
+            Priority::Urgent,
+            "the new area's shallowest tile fills it"
+        );
+        assert_eq!(loaded(&sel), vec![0, 2, 5, 8], "nothing else in between");
+    }
+
+    /// Photorealistic tilesets nest an external tileset every few levels, so
+    /// the path into a new area often crosses a tile without content. Such a
+    /// tile cannot fill the hole, and neither can a failed one: the hole fill
+    /// recorded below it has to reach the tile above.
+    #[test]
+    fn skip_lod_fills_an_area_across_a_tile_that_cannot_load() {
+        let mut tree = chain();
+        tree.nodes[2].content_uri = None;
+        let (tree, content, history, shown) = turned_into_view(tree);
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        assert_eq!(sel.render, vec![shown], "what was on screen stays");
+        assert_eq!(
+            load_of(&sel, 3).priority,
+            Priority::Urgent,
+            "the shallowest tile that can load fills the area"
+        );
+        assert_eq!(loaded(&sel), vec![0, 3, 5, 8]);
+
+        let (tree, mut content, history, _) = turned_into_view(chain());
+        content[2] = TileContent::Failed;
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        assert_eq!(
+            load_of(&sel, 3).priority,
+            Priority::Urgent,
+            "past a failed tile"
+        );
+        assert_eq!(loaded(&sel), vec![0, 3, 5, 8]);
+    }
+
+    /// After a zoom-in that skipped levels, every tile on the way down refined
+    /// last frame. Zooming out must load the new end of the cut, not the
+    /// skipped tiles between it and the old one.
+    #[test]
+    fn skip_lod_zoom_out_loads_the_new_end_of_the_cut_only() {
+        let tree = chain();
+        let mut content = fresh(&tree);
+        for tile in [0, 1, 5, 8] {
+            content[tile] = TileContent::Ready;
+        }
+        let mut history = no_history(tree.len());
+        history.refined[..8].fill(true);
+        history.rendered[8] = true;
+        // From 30 km, refinement ends at depth 3 (≈11 px; depth 2 is ≈22).
+        let far = DVec3::new(0.0, 0.0, 30_000.0);
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(far));
+        assert_eq!(loaded(&sel), vec![3], "only the new end of the cut");
+        assert_eq!(
+            sel.render,
+            vec![5],
+            "the finest Ready tile below it shows meanwhile"
+        );
+    }
+
+    #[test]
+    fn skip_lod_keeps_a_tile_in_flight_and_measures_from_it() {
+        let tree = chain();
+        let mut content = fresh(&tree);
+        content[3] = TileContent::Loading;
+        let history = no_history(tree.len());
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        // Depth 3 is not 16× finer than depth 1, but it is already loading:
+        // it stays wanted, and the next skip is measured from it (depth 7,
+        // ≈20.9 px, is just under its ≈338 / 16).
+        assert_eq!(loaded(&sel), vec![0, 1, 3, 7, 8]);
+    }
+
+    /// Land one requested load per frame, in the selection's order (a slow
+    /// network), until nothing is left to load. Returns the tiles loaded,
+    /// whether the view stayed covered from its first paint on, and the final
+    /// render list.
+    fn simulate(tree: &TileTree, p: SelectParams) -> (Vec<usize>, bool, Vec<usize>) {
+        let n = tree.len();
+        let mut content = fresh(tree);
+        let mut history = no_history(n);
+        let mut landed = Vec::new();
+        let mut painted = false;
+        let mut stayed_covered = true;
+        for _ in 0..64 {
+            let sel = select(tree, &content, &history, &no_cull, p);
+            if painted && !sel.covered {
+                stayed_covered = false;
+            }
+            painted |= !sel.render.is_empty();
+            history.absorb(&sel, n);
+            let next = sel
+                .loads
+                .iter()
+                .find(|r| !r.deferred && content[r.tile] == TileContent::Pending);
+            match next {
+                Some(r) => {
+                    content[r.tile] = TileContent::Ready;
+                    landed.push(r.tile);
+                }
+                None => return (landed, stayed_covered, sel.render),
+            }
+        }
+        panic!("the selection never settled");
+    }
+
+    #[test]
+    fn skip_lod_reaches_the_same_cut_with_fewer_loads() {
+        let tree = chain();
+        let (every, every_covered, every_cut) = simulate(&tree, params(CHAIN_CAM));
+        let (mut skipped, skipped_covered, skipped_cut) = simulate(&tree, skip_params(CHAIN_CAM));
+        assert_eq!(every_cut, vec![8]);
+        assert_eq!(skipped_cut, every_cut, "the same final cut");
+        assert_eq!(every.len(), 9);
+        skipped.sort_unstable();
+        assert_eq!(skipped, vec![0, 1, 5, 8], "four loads instead of nine");
+        assert!(
+            every_covered && skipped_covered,
+            "no hole after the first paint"
+        );
+    }
+
+    /// A contentless root over two childless tiles. Seen from (0, 0, 1000):
+    /// `near` at the origin errs ≈100 px, `far` 1000 m further back ≈30 px,
+    /// and the root ≈1.5 px, so the root is not part of the coarse view.
+    fn two_frontiers() -> TileTree {
+        let node = |parent, geometric_error, center, radius, uri: Option<&str>| TileNode {
+            parent,
+            children: vec![],
+            depth: u32::from(parent.is_some()),
+            geometric_error,
+            refine: Refine::Replace,
+            content_uri: uri.map(str::to_string),
+            volume: sphere(center, radius),
+            world_from_content: DMat4::IDENTITY,
+            world_from_tile: DMat4::IDENTITY,
+        };
+        let mut tree = TileTree::default();
+        tree.nodes
+            .push(node(None, 1.0, DVec3::new(0.0, 0.0, -500.0), 600.0, None));
+        tree.nodes
+            .push(node(Some(0), 76.0, DVec3::ZERO, 10.0, Some("near.glb")));
+        tree.nodes.push(node(
+            Some(0),
+            46.0,
+            DVec3::new(0.0, 0.0, -1000.0),
+            10.0,
+            Some("far.glb"),
+        ));
+        tree.nodes[0].children = vec![1, 2];
+        tree
+    }
+
+    #[test]
+    fn coarse_view_frontier_loads_before_the_rest() {
+        let tree = two_frontiers();
+        let content = fresh(&tree);
+        let history = no_history(tree.len());
+        let cam = DVec3::new(0.0, 0.0, 1000.0);
+        let coarse = SelectParams {
+            progressive_resolution_height_fraction: 0.3,
+            ..params(cam)
+        };
+
+        let sel = select(&tree, &content, &history, &no_cull, params(cam));
+        assert_eq!(load_of(&sel, 1).priority, Priority::Descend);
+        assert_eq!(load_of(&sel, 2).priority, Priority::Descend);
+
+        // ≈100 × 0.3 is still above 16 px: the coarse view needs the near
+        // tile, and it outranks the far frontier (≈30 × 0.3 = 9 px).
+        let sel = select(&tree, &content, &history, &no_cull, coarse);
+        assert_eq!(load_of(&sel, 1).priority, Priority::Progressive);
+        assert_eq!(load_of(&sel, 2).priority, Priority::Descend);
+        assert_eq!(sel.loads[0].tile, 1, "the coarse view sorts first");
+
+        // A fraction outside (0, 0.5] turns it off, as in CesiumJS.
+        let off = SelectParams {
+            progressive_resolution_height_fraction: 0.6,
+            ..coarse
+        };
+        let sel = select(&tree, &content, &history, &no_cull, off);
+        assert_eq!(load_of(&sel, 1).priority, Priority::Descend);
+
+        // A camera inside the tile still makes it Urgent.
+        let inside = SelectParams {
+            cam_pos: DVec3::new(0.0, 0.0, 5.0),
+            ..coarse
+        };
+        let sel = select(&tree, &content, &history, &no_cull, inside);
+        assert_eq!(load_of(&sel, 1).priority, Priority::Urgent);
+    }
+
+    /// Nearly every ancestor of the cut belongs to the coarse view. Promoting
+    /// them would put every zoom-out load ahead of the cut's own loads.
+    #[test]
+    fn coarse_view_leaves_the_preload_tier_alone() {
+        let tree = fixture_tree();
+        let mut content = all(TileContent::Ready, tree.len());
+        for slot in content.iter_mut().take(5) {
+            *slot = TileContent::Pending;
+        }
+        let mut history = no_history(tree.len());
+        history.rendered[5..].fill(true);
+        let p = SelectParams {
+            progressive_resolution_height_fraction: 0.3,
+            ..params(DVec3::new(0.0, 5.0, 0.0))
+        };
+        let sel = select(&tree, &content, &history, &no_cull, p);
+        for anc in 0..=4 {
+            assert_eq!(load_of(&sel, anc).priority, Priority::Preload, "tile {anc}");
+        }
+    }
+
+    /// Where the coarse view stops is a skip target too, so it paints while
+    /// the final tiles load.
+    #[test]
+    fn coarse_view_leaf_is_loaded_when_skipping_levels() {
+        let tree = chain();
+        let content = fresh(&tree);
+        let history = no_history(tree.len());
+        let p = SelectParams {
+            progressive_resolution_height_fraction: 0.3,
+            ..skip_params(CHAIN_CAM)
+        };
+        // Depth 5 is the coarse view's last refining tile (83.7 × 0.3 > 16)
+        // and depth 6 where it stops (41.8 × 0.3 < 16).
+        let sel = select(&tree, &content, &history, &no_cull, p);
+        assert_eq!(loaded(&sel), vec![0, 1, 5, 6, 8]);
+    }
+
+    #[test]
+    fn a_moving_camera_defers_small_tiles_only() {
+        let tree = chain();
+        let content = fresh(&tree);
+        let history = no_history(tree.len());
+        let moving = |camera_movement| SelectParams {
+            cull_requests_while_moving_multiplier: 60.0,
+            camera_movement,
+            ..params(CHAIN_CAM)
+        };
+
+        // 1 m in a frame: 60 / diameter ≥ 1 for every tile of radius 30 m or
+        // less. Deferred loads stay wanted.
+        let sel = select(&tree, &content, &history, &no_cull, moving(1.0));
+        assert_eq!(loaded(&sel), (0..=8).collect::<Vec<_>>());
+        for req in &sel.loads {
+            let (_, radius) = tree.nodes[req.tile].volume.bounding_sphere();
+            assert_eq!(req.deferred, radius <= 30.0, "tile {}", req.tile);
+        }
+
+        // Under 1/60 m defers nothing: diameters count as at least 1 m.
+        let sel = select(&tree, &content, &history, &no_cull, moving(0.016));
+        assert!(sel.loads.iter().all(|r| !r.deferred));
+
+        // The multiplier at 0 turns it off.
+        let off = SelectParams {
+            cull_requests_while_moving_multiplier: 0.0,
+            ..moving(1.0)
+        };
+        let sel = select(&tree, &content, &history, &no_cull, off);
+        assert!(sel.loads.iter().all(|r| !r.deferred));
+    }
+
+    /// A deferred tile is not requested this frame, so, as in CesiumJS, it is
+    /// no reference for the skip rule.
+    #[test]
+    fn a_deferred_tile_is_not_a_skip_reference() {
+        let tree = chain();
+        let content = fresh(&tree);
+        let history = no_history(tree.len());
+        let p = SelectParams {
+            cull_requests_while_moving_multiplier: 60.0,
+            camera_movement: 2.0,
+            ..skip_params(CHAIN_CAM)
+        };
+        // 2 m defers depth 1 (radius 50) but not the root (radius 100): the
+        // skip rule measures from the root, so depth 4 (≈168 px, under
+        // ≈2967 / 16) is wanted.
+        let sel = select(&tree, &content, &history, &no_cull, p);
+        assert!(load_of(&sel, 1).deferred);
+        assert!(!load_of(&sel, 0).deferred);
+        assert!(loaded(&sel).contains(&4));
+        let still = select(&tree, &content, &history, &no_cull, skip_params(CHAIN_CAM));
+        assert!(!loaded(&still).contains(&4));
+    }
+
+    /// A contentless root over a tile on the view axis and one 45° off it,
+    /// seen from (0, 0, 100) looking at the origin.
+    fn centre_and_edge() -> TileTree {
+        let node = |parent: Option<usize>, center, radius, uri: Option<&str>| TileNode {
+            parent,
+            children: vec![],
+            depth: u32::from(parent.is_some()),
+            geometric_error: 1.0,
+            refine: Refine::Replace,
+            content_uri: uri.map(str::to_string),
+            volume: sphere(center, radius),
+            world_from_content: DMat4::IDENTITY,
+            world_from_tile: DMat4::IDENTITY,
+        };
+        let mut tree = TileTree::default();
+        tree.nodes
+            .push(node(None, DVec3::new(0.0, 0.0, -150.0), 240.0, None));
+        tree.nodes.push(node(
+            Some(0),
+            DVec3::new(0.0, 0.0, -300.0),
+            5.0,
+            Some("centre.glb"),
+        ));
+        tree.nodes.push(node(
+            Some(0),
+            DVec3::new(100.0, 0.0, 0.0),
+            5.0,
+            Some("edge.glb"),
+        ));
+        tree.nodes[0].children = vec![1, 2];
+        tree
+    }
+
+    #[test]
+    fn foveated_holds_back_the_edge_of_the_view() {
+        let tree = centre_and_edge();
+        let content = fresh(&tree);
+        let history = no_history(tree.len());
+        let cam = DVec3::new(0.0, 0.0, 100.0);
+        let (centre, edge) = (1, 2);
+        let order = |sel: &Selection| sel.loads.iter().map(|r| r.tile).collect::<Vec<_>>();
+
+        // Without it, the nearer edge tile loads first.
+        let sel = select(&tree, &content, &history, &no_cull, skip_params(cam));
+        assert_eq!(order(&sel), vec![edge, centre]);
+
+        let foveated = |since_camera_moved_s| SelectParams {
+            foveated: Some(Foveated::default()),
+            since_camera_moved_s,
+            ..skip_params(cam)
+        };
+        // Right after a move, the edge tile waits; it sorts last either way.
+        let sel = select(&tree, &content, &history, &no_cull, foveated(Some(0.0)));
+        assert_eq!(order(&sel), vec![centre, edge]);
+        assert!(load_of(&sel, edge).deferred && load_of(&sel, edge).off_centre);
+        assert!(!load_of(&sel, centre).deferred && !load_of(&sel, centre).off_centre);
+
+        // After the 0.2 s delay it may start, still after the centre.
+        let sel = select(&tree, &content, &history, &no_cull, foveated(Some(1.0)));
+        assert_eq!(order(&sel), vec![centre, edge]);
+        assert!(!load_of(&sel, edge).deferred);
+
+        // Without a clock nothing is held back.
+        let sel = select(&tree, &content, &history, &no_cull, foveated(None));
+        assert!(sel.loads.iter().all(|r| !r.deferred));
+
+        // As in CesiumJS, replaced tiles are held back only while levels are
+        // skipped.
+        let p = SelectParams {
+            skip_lod: None,
+            ..foveated(Some(0.0))
+        };
+        let sel = select(&tree, &content, &history, &no_cull, p);
+        assert!(sel.loads.iter().all(|r| !r.deferred && !r.off_centre));
     }
 }

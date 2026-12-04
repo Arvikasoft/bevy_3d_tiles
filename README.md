@@ -21,8 +21,11 @@ for bugs and feature requests.
 
 - **3D Tiles 1.1 traversal** — per-tile `geometricError` screen-space-error
   selection with replacement refinement, zoom-out protection, frame-history
-  kicking (no holes while streaming), Urgent/Normal/Preload request
-  priorities recomputed per frame, and cancellation of out-of-cut fetches.
+  kicking (no holes while streaming), request priorities recomputed per
+  frame, and cancellation of out-of-cut fetches. CesiumJS's request policies
+  are available as options: skipping levels of detail, the coarse view first,
+  no requests for small tiles while the camera moves, and the centre of the
+  view first (see below).
 - **Packed `.3tz` archives streamed over HTTP range requests** — one blob per
   asset, no unpacking, no server compute. Opening costs a single parallel
   round-trip pair (suffix: EOCD + central directory + `@3dtilesIndex1@`;
@@ -127,6 +130,51 @@ optional seams wire it into a host app:
 
 All have inert defaults — a standalone viewer can ignore every one of them.
 
+## CesiumJS request policies (opt-in)
+
+Four `Tiles3dConfig` fields port how CesiumJS decides which tiles to request
+and when. Each is off by default; the values below are CesiumJS's defaults.
+
+| Field | CesiumJS option | What it does |
+|---|---|---|
+| `skip_lod: Some(SkipLod::default())` | `skipLevelOfDetail` with `baseScreenSpaceError` 1024, `skipScreenSpaceErrorFactor` 16, `skipLevels` 1 | Loads every level above the base error, then only tiles 16× finer than the nearest ancestor with content, and the final tiles. The levels in between are never downloaded. |
+| `progressive_resolution_height_fraction: 0.3` | `progressiveResolutionHeightFraction` | The tiles a screen 30% as tall would need load first (`Priority::Progressive`), so a coarse view of the whole screen completes early. |
+| `cull_requests_while_moving_multiplier: 60.0` | `cullRequestsWhileMoving`, `cullRequestsWhileMovingMultiplier` | No new load starts for a tile while `60 × camera movement per frame ≥ its diameter`. Large tiles still load during a camera flight; loads in flight go on. |
+| `foveated: Some(Foveated::default())` | `foveatedScreenSpaceError` with `foveatedConeSize` 0.1, `foveatedMinimumScreenSpaceErrorRelaxation` 0, `foveatedTimeDelay` 0.2 | Loads away from the centre of the view sort last and wait until the camera has been still for 0.2 s. Needs bevy's `Time<Real>` clock (any app with `TimePlugin`). |
+
+```rust
+use bevy_3d_tiles::{Foveated, SkipLod, Tiles3dConfig};
+
+// Insert before `Tiles3dPlugin`, as any `Tiles3dConfig` override.
+let config = Tiles3dConfig {
+    skip_lod: Some(SkipLod::default()),
+    progressive_resolution_height_fraction: 0.3,
+    cull_requests_while_moving_multiplier: 60.0,
+    foveated: Some(Foveated::default()),
+    ..Default::default()
+};
+```
+
+Where skipping levels differs from CesiumJS:
+
+- **One level on screen at a time.** CesiumJS draws each finer tile over its
+  loaded ancestor as soon as it arrives, and a stencil pass keeps the levels
+  from overlapping. This crate keeps its swap: the coarse tile stays until
+  every final tile in its area is ready, then they all replace it in one
+  frame. The final tiles that arrive first wait hidden and stay resident, even
+  past `max_resident_tiles`, so the swap cannot be evicted away.
+- **Tiles without content pass the reference on.** CesiumJS measures the skip
+  from the nearest ancestor that is loaded, requested, or has no content of
+  its own, such as an external tileset. Photorealistic tilesets nest an
+  external tileset every few levels, so with the one-level swap that rule
+  would leave no intermediate level between the base levels and the final
+  ones. Here the reference is the nearest ancestor with content.
+- **Holes are filled.** An area that comes into view, or one where no
+  ancestor is loaded, loads its shallowest tile at Urgent priority so it does
+  not stay empty while its final tiles stream.
+- **Zooming out loads only the new end of the cut.** The tiles that were
+  skipped on the way in stay skipped.
+
 ## Cargo features
 
 | Feature | Default | Pulls | For |
@@ -170,6 +218,27 @@ attribution lines whenever tiles are visible, and bring your own API key
 | 0.1 – 0.2 | 0.18 |
 
 ## Upgrading
+
+### Unreleased (on top of 0.6.0)
+
+- **CesiumJS's request policies** (see above): `Tiles3dConfig` gains
+  `skip_lod`, `progressive_resolution_height_fraction`,
+  `cull_requests_while_moving_multiplier` and `foveated`, all off by default.
+  Config literals built with `..Default::default()` need no change, and with
+  the policies off the tiles load exactly as in 0.6.0.
+- **`traversal` API changes**, for code that calls `traversal::select`
+  itself:
+  - `SelectParams` gains `skip_lod`, `progressive_resolution_height_fraction`,
+    `cull_requests_while_moving_multiplier`, `camera_movement`, `foveated`,
+    `fov_rad` and `since_camera_moved_s`;
+  - `LoadRequest` gains `deferred` (do not start this frame; keep it if in
+    flight) and `off_centre`;
+  - `Selection` gains `ready_waiting`;
+  - `Priority` gains `Progressive`, between `Urgent` and `Descend`;
+  - `TileContent` gains `Loading`, for content in flight. Like `Pending`, it
+    is not displayable.
+- **`drive_tiles3d` reads `Time<Real>` when the app has it**, for the foveated
+  hold-back. An app without it works as before, with that hold-back off.
 
 ### 0.5.x → 0.6.0
 
