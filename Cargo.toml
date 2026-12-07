@@ -25,6 +25,9 @@ default = []
 points = ["dep:bevy_pointcloud"]
 # Gaussian-splat tile content (KHR_gaussian_splatting) via bevy_gaussian_splatting.
 splats = ["dep:bevy_gaussian_splatting"]
+# Experimental reader for the 3D Tiles 2.0 draft tileset (src/tileset2.rs).
+# The spec is a draft: this may change or go away in any release.
+tiles-2-draft = []
 
 [dependencies]
 # The bevy-free CPU half of tile decode: container split/rebuild, meshopt
@@ -114,6 +117,10 @@ web-sys = { version = "0.3", features = [
 bevy = { version = "0.20", default-features = false, features = ["basis-universal"] }
 # Native byte-range source (runs on a worker thread, never inside an async runtime).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+
+[[example]]
+name = "tiles2_compare"
+required-features = ["tiles-2-draft"]
 
 [dev-dependencies]
 base64 = "0.22"

@@ -1,0 +1,456 @@
+{
+  "asset": {
+    "version": "2.1",
+    "generator": "bevy_3d_tiles demo fixture (converted from tileset.json)"
+  },
+  "extensionsUsed": ["3DTILES_tileset"],
+  "extensionsRequired": ["3DTILES_tileset"],
+  "extensions": {
+    "3DTILES_tileset": {
+      "geometricError": 64.0
+    }
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [0]
+    }
+  ],
+  "shapes": [
+    {
+      "type": "sphere",
+      "sphere": {
+        "radius": 30.0
+      }
+    },
+    {
+      "type": "box",
+      "box": {
+        "size": [20.0, 8.0, 20.0]
+      }
+    },
+    {
+      "type": "box",
+      "box": {
+        "size": [10.0, 8.0, 10.0]
+      }
+    },
+    {
+      "type": "sphere",
+      "sphere": {
+        "radius": 8.12403840463596
+      }
+    }
+  ],
+  "files": [
+    {
+      "uri": "content/root.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/c_sw.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/c_se.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/c_nw.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/c_ne.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_sw0.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_sw1.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_sw2.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_sw3.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_se0.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_se1.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_se2.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_se3.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_nw0.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_nw1.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_nw2.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_nw3.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_ne0.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_ne1.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_ne2.glb",
+      "mimeType": "model/gltf-binary"
+    },
+    {
+      "uri": "content/l_ne3.glb",
+      "mimeType": "model/gltf-binary"
+    }
+  ],
+  "externalAssets": [
+    {
+      "file": 0
+    },
+    {
+      "file": 1
+    },
+    {
+      "file": 2
+    },
+    {
+      "file": 3
+    },
+    {
+      "file": 4
+    },
+    {
+      "file": 5
+    },
+    {
+      "file": 6
+    },
+    {
+      "file": 7
+    },
+    {
+      "file": 8
+    },
+    {
+      "file": 9
+    },
+    {
+      "file": 10
+    },
+    {
+      "file": 11
+    },
+    {
+      "file": 12
+    },
+    {
+      "file": 13
+    },
+    {
+      "file": 14
+    },
+    {
+      "file": 15
+    },
+    {
+      "file": 16
+    },
+    {
+      "file": 17
+    },
+    {
+      "file": 18
+    },
+    {
+      "file": 19
+    },
+    {
+      "file": 20
+    }
+  ],
+  "nodes": [
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 16.0,
+          "refine": "REPLACE"
+        }
+      },
+      "boundingVolume": {
+        "shape": 0
+      },
+      "externalAsset": 0,
+      "children": [1, 2, 3, 4]
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 4.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 1,
+        "translation": [-10.0, 0.0, 10.0]
+      },
+      "externalAsset": 1,
+      "children": [5, 6, 7, 8]
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 4.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 1,
+        "translation": [10.0, 0.0, 10.0]
+      },
+      "externalAsset": 2,
+      "children": [9, 10, 11, 12]
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 4.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 1,
+        "translation": [-10.0, 0.0, -10.0]
+      },
+      "externalAsset": 3,
+      "children": [13, 14, 15, 16]
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 4.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 1,
+        "translation": [10.0, -3.0, -10.0]
+      },
+      "translation": [0.0, 3.0, 0.0],
+      "externalAsset": 4,
+      "children": [17, 18, 19, 20]
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 2,
+        "translation": [-15.0, 0.0, 15.0]
+      },
+      "externalAsset": 5
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 3,
+        "translation": [-5.0, 0.0, 15.0]
+      },
+      "externalAsset": 6
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 2,
+        "translation": [-15.0, 0.0, 5.0]
+      },
+      "externalAsset": 7
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 3,
+        "translation": [-5.0, 0.0, 5.0]
+      },
+      "externalAsset": 8
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 3,
+        "translation": [5.0, 0.0, 15.0]
+      },
+      "externalAsset": 9
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 2,
+        "translation": [15.0, 0.0, 15.0]
+      },
+      "externalAsset": 10
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 3,
+        "translation": [5.0, 0.0, 5.0]
+      },
+      "externalAsset": 11
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 2,
+        "translation": [15.0, 0.0, 5.0]
+      },
+      "externalAsset": 12
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 2,
+        "translation": [-15.0, 0.0, -5.0]
+      },
+      "externalAsset": 13
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 3,
+        "translation": [-5.0, 0.0, -5.0]
+      },
+      "externalAsset": 14
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 2,
+        "translation": [-15.0, 0.0, -15.0]
+      },
+      "externalAsset": 15
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 3,
+        "translation": [-5.0, 0.0, -15.0]
+      },
+      "externalAsset": 16
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 3,
+        "translation": [5.0, -3.0, -5.0]
+      },
+      "externalAsset": 17
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 2,
+        "translation": [15.0, -3.0, -5.0]
+      },
+      "externalAsset": 18
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 3,
+        "translation": [5.0, -3.0, -15.0]
+      },
+      "externalAsset": 19
+    },
+    {
+      "extensions": {
+        "3DTILES_tileset": {
+          "geometricError": 0.0
+        }
+      },
+      "boundingVolume": {
+        "shape": 2,
+        "translation": [15.0, -3.0, -15.0]
+      },
+      "externalAsset": 20
+    }
+  ]
+}

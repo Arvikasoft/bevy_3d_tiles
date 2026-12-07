@@ -91,7 +91,7 @@ impl WorldVolume {
         }
     }
 
-    fn transformed(&self, m: &DMat4) -> WorldVolume {
+    pub(crate) fn transformed(&self, m: &DMat4) -> WorldVolume {
         match self {
             WorldVolume::Sphere { center, radius } => WorldVolume::Sphere {
                 center: m.transform_point3(*center),

@@ -65,6 +65,9 @@ mod index_writes;
 pub mod ktx2;
 pub mod pick;
 pub mod schema;
+// Experimental 3D Tiles 2.0 draft reader. Not wired into open or graft.
+#[cfg(feature = "tiles-2-draft")]
+pub mod tileset2;
 pub mod traversal;
 
 // The README's Rust blocks compile as doctests, so the quickstart cannot drift
