@@ -5,9 +5,10 @@
 //! ```
 //!
 //! Each directory holds `tileset.json` and `root.tileset.gltf` for the same
-//! tree. Both are built into tile trees (1.1 with the Z-up to Bevy map, 2.0
-//! with the identity) and compared by `tileset2::compare_trees`. Prints PASS
-//! or the first differences per directory. Exits 1 on any difference.
+//! tree. Both are built into tile trees (1.1 with the Z-up to Bevy map and
+//! the 2.0 box size floor, 2.0 with the identity) and compared by
+//! `tileset2::compare_trees`. Prints PASS or the first differences per
+//! directory. Exits 1 on any difference.
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -19,8 +20,9 @@ use bevy_3d_tiles::traversal::{TileTree, TreeFrame, ZUP_TO_BEVY};
 
 fn compare(dir: &Path) -> Result<usize, Vec<String>> {
     let read = |name: &str| std::fs::read(dir.join(name)).map_err(|e| vec![format!("{name}: {e}")]);
-    let v1 =
+    let mut v1 =
         parse_tileset(&read("tileset.json")?).map_err(|e| vec![format!("tileset.json: {e}")])?;
+    tileset2::floor_flat_boxes(&mut v1.root);
     let a = TileTree::build(&v1, ZUP_TO_BEVY, TreeFrame::Local).map_err(|e| vec![e])?;
     let v2 = tileset2::parse(&read("root.tileset.gltf")?).map_err(|e| vec![e])?;
     let b = tileset2::build_tree(&v2, DMat4::IDENTITY).map_err(|e| vec![e])?;

@@ -549,6 +549,39 @@ struct ExternalAsset {
     file: usize,
 }
 
+/// The box edge (metres) that `floor_flat_boxes` gives a flat 1.1 box. A glTF 2.1
+/// box size must be > 0 (`shape.box.schema.json`, `exclusiveMinimum: 0`),
+/// while a 1.1 box may have a zero half-axis (a flat tile).
+pub const BOX_SIZE_FLOOR: f64 = 1e-3;
+
+/// Give every 1.1 box half-axis shorter than `BOX_SIZE_FLOOR / 2` that length,
+/// so a 1.1 tree compares equal to its 2.0 form.
+/// A zero half-axis takes the direction of the cross product of the other two.
+pub fn floor_flat_boxes(tile: &mut crate::schema::Tile) {
+    if let Some(b) = tile.bounding_volume.obb.as_mut() {
+        let half = BOX_SIZE_FLOOR / 2.0;
+        let axis = |b: &[f64; 12], k: usize| DVec3::from_slice(&b[3 + 3 * k..6 + 3 * k]);
+        for k in 0..3 {
+            let a = axis(b, k);
+            if a.length() >= half {
+                continue;
+            }
+            let dir = a
+                .try_normalize()
+                .or_else(|| {
+                    axis(b, (k + 1) % 3)
+                        .cross(axis(b, (k + 2) % 3))
+                        .try_normalize()
+                })
+                .unwrap_or(DVec3::AXES[k]);
+            b[3 + 3 * k..6 + 3 * k].copy_from_slice(&(dir * half).to_array());
+        }
+    }
+    for child in &mut tile.children {
+        floor_flat_boxes(child);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -896,5 +929,32 @@ mod tests {
             "",
             "geometricError",
         );
+    }
+
+    #[test]
+    fn flat_box_compares_equal_after_the_floor() {
+        // 1.1: a flat box (zero z half-axis). 2.0: the same box under
+        // (x, y, z) -> (x, z, -y), its flat edge floored to 1e-3.
+        let v1 = br#"{"asset":{"version":"1.1"},"geometricError":10,"root":{
+            "boundingVolume":{"box":[1,2,3, 4,0,0, 0,5,0, 0,0,0]},
+            "geometricError":1,"refine":"REPLACE","content":{"uri":"a.glb"}}}"#;
+        let v2 = br#"{"asset":{"version":"2.1"},
+            "extensionsUsed":["3DTILES_tileset"],"extensionsRequired":["3DTILES_tileset"],
+            "extensions":{"3DTILES_tileset":{"geometricError":10}},
+            "scene":0,"scenes":[{"nodes":[0]}],
+            "nodes":[{"extensions":{"3DTILES_tileset":{"geometricError":1,"refine":"REPLACE"}},
+                "boundingVolume":{"shape":0,"translation":[1,3,-2]},"externalAsset":0}],
+            "shapes":[{"type":"box","box":{"size":[8,0.001,10]}}],
+            "files":[{"uri":"a.glb"}],"externalAssets":[{"file":0}]}"#;
+        let b = build_tree(&parse(v2).unwrap(), DMat4::IDENTITY).unwrap();
+        let mut t = schema::parse_tileset(v1).unwrap();
+        let raw = TileTree::build(&t, ZUP_TO_BEVY, TreeFrame::Local).unwrap();
+        assert!(!compare_trees(&raw, &b).is_empty(), "the floor must matter");
+        floor_flat_boxes(&mut t.root);
+        let obb = t.root.bounding_volume.obb.unwrap();
+        assert_eq!(obb[3..], [4.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 5e-4]);
+        let a = TileTree::build(&t, ZUP_TO_BEVY, TreeFrame::Local).unwrap();
+        let diffs = compare_trees(&a, &b);
+        assert!(diffs.is_empty(), "{diffs:#?}");
     }
 }
