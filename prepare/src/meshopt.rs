@@ -3,7 +3,8 @@
 //!
 //! A faithful port of the reference decoder bundled with the writer's encoder
 //! (`meshoptimizer/meshopt_decoder_reference.js`, by Jasper St. Pierre / Arseny
-//! Kapoulkine, MIT) — chosen over the `meshopt` FFI crate so the wasm build
+//! Kapoulkine, MIT; notice in `THIRD-PARTY-NOTICES.md`) — chosen over the
+//! `meshopt` FFI crate so the wasm build
 //! stays C-toolchain-free (a meshopt C FFI would complicate the wasm build).
 //! The codec decodes at GB/s and is small and self-contained, so the port is
 //! ~one screen per stage:
