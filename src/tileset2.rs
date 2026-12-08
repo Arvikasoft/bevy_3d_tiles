@@ -28,9 +28,12 @@
 //! Refused with an error that names the feature: `EXT_geospatial_crs`
 //! (global tilesets), `EXT_georeference`, any other required extension
 //! (region shapes need one), other shape types, embedded files
-//! (`files[].bufferView`), GLB tilesets and external tilesets named
-//! `*.tileset.gltf` / `*.tileset.glb`. An external tileset under another
-//! name is caught only after its fetch, by [`classify`].
+//! (`files[].bufferView` or a `data:` URI), GLB tilesets and external
+//! tilesets named `*.tileset.gltf` / `*.tileset.glb` (any case). An external
+//! tileset under another name is caught only after its fetch, by
+//! [`classify`]. Also refused, as the spec forbids or requires them: more
+//! than one scene, a missing root `3DTILES_tileset.geometricError`, a node
+//! `mesh`. `files[].aliases` are ignored.
 //!
 //! Not done: unconditional refinement (a child whose geometric error is >=
 //! its parent's is never rendered in 2.0). The tree here renders such a tile
@@ -110,6 +113,20 @@ pub fn parse(bytes: &[u8]) -> Result<Doc, String> {
         return Err(
             "EXT_geospatial_crs (a global tileset) is not supported: local frame only".into(),
         );
+    }
+    match &doc.extensions.tileset {
+        Some(t) if t.geometric_error >= 0.0 => {}
+        _ => {
+            return Err(
+                "the root 3DTILES_tileset.geometricError is required and must be >= 0".into(),
+            );
+        }
+    }
+    if doc.scenes.len() != 1 {
+        return Err(format!(
+            "a 3D Tiles 2.0 tileset holds exactly one scene, this one holds {}",
+            doc.scenes.len()
+        ));
     }
     Ok(doc)
 }
@@ -255,6 +272,11 @@ impl Builder<'_> {
                 "node {i}: EXT_georeference is not supported: local frame only"
             ));
         }
+        if node.mesh.is_some() {
+            return Err(format!(
+                "node {i} has a mesh: a tileset node must not, content goes through externalAsset"
+            ));
+        }
         let local = match node.matrix {
             Some(_)
                 if node.translation.is_some()
@@ -361,7 +383,13 @@ fn content_uri(doc: &Doc, asset: usize) -> Result<String, String> {
     let uri = f.uri.as_ref().ok_or_else(|| {
         format!("files[{file}].bufferView content (an embedded file) is not supported")
     })?;
-    let path = uri.split(['?', '#']).next().unwrap_or(uri);
+    let lower = uri.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        return Err(format!(
+            "files[{file}] is a data: URI (an embedded file): not supported"
+        ));
+    }
+    let path = lower.split(['?', '#']).next().unwrap_or(&lower);
     if path.ends_with(".tileset.gltf") || path.ends_with(".tileset.glb") {
         return Err(format!("external 2.0 tileset '{uri}' is not supported"));
     }
@@ -422,6 +450,14 @@ pub struct Doc {
 struct RootExtensions {
     #[serde(rename = "EXT_geospatial_crs", default)]
     geospatial_crs: Option<IgnoredAny>,
+    #[serde(rename = "3DTILES_tileset", default)]
+    tileset: Option<RootTileset>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RootTileset {
+    geometric_error: f64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -447,6 +483,8 @@ struct Node {
     bounding_volume: Option<BoundingVolume>,
     #[serde(default)]
     external_asset: Option<usize>,
+    #[serde(default)]
+    mesh: Option<IgnoredAny>,
     #[serde(default)]
     extensions: NodeExtensions,
 }
@@ -789,5 +827,30 @@ mod tests {
         );
         refused(r#", "refine": "ADD""#, "", "refine");
         refused(r#""children": [2]"#, r#""children": [1]"#, "not a tree");
+        refused(
+            r#""uri": "c.glb""#,
+            r#""uri": "data:model/gltf-binary;base64,AAAA""#,
+            "data: URI",
+        );
+        refused(
+            r#""uri": "c.glb""#,
+            r#""uri": "C.TILESET.GLTF""#,
+            "external 2.0 tileset",
+        );
+        refused(
+            r#""boundingVolume": { "shape": 2 },"#,
+            r#""boundingVolume": { "shape": 2 }, "mesh": 0,"#,
+            "mesh",
+        );
+        refused(
+            r#""scenes": [{ "nodes": [1] }]"#,
+            r#""scenes": [{ "nodes": [1] }, { "nodes": [1] }]"#,
+            "exactly one scene",
+        );
+        refused(
+            r#""extensions": { "3DTILES_tileset": { "geometricError": 100 } },"#,
+            "",
+            "geometricError",
+        );
     }
 }
