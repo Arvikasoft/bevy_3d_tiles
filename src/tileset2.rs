@@ -618,7 +618,8 @@ mod tests {
     }
 
     /// A tree with different extents on all three axes, a rotated child, an
-    /// off-centre translation and a matrix node. Every expected number is
+    /// off-centre translation, a matrix node and a rotated, non-uniformly
+    /// scaled bounding volume. Every expected number is
     /// worked out by hand in the comments, so a mirrored axis, a half versus
     /// full box size, a wrong quaternion order or a wrong multiply order fails.
     const ASYM: &str = r#"{
@@ -631,7 +632,8 @@ mod tests {
         "shapes": [
             { "type": "box", "box": { "size": [2, 4, 6] } },
             { "type": "sphere", "sphere": { "radius": 1 } },
-            { "type": "sphere" }
+            { "type": "sphere" },
+            { "type": "box", "box": { "size": [4, 2, 6] } }
         ],
         "files": [
             { "uri": "a.glb", "mimeType": "model/gltf-binary" },
@@ -651,7 +653,7 @@ mod tests {
                 "translation": [1, 2, 3],
                 "boundingVolume": { "shape": 0, "translation": [0.5, 0, 0] },
                 "externalAsset": 0,
-                "children": [3, 0]
+                "children": [3, 0, 4]
             },
             {
                 "extensions": { "3DTILES_tileset": { "geometricError": 0 } },
@@ -664,6 +666,17 @@ mod tests {
                 "rotation": [0, 0.7071067811865476, 0, 0.7071067811865476],
                 "boundingVolume": { "shape": 0, "translation": [1, 0, 0] },
                 "children": [2]
+            },
+            {
+                "extensions": { "3DTILES_tileset": { "geometricError": 1 } },
+                "translation": [10, 0, 0],
+                "rotation": [0, 0, 0.7071067811865476, 0.7071067811865476],
+                "boundingVolume": {
+                    "shape": 3,
+                    "translation": [1, 0, 0],
+                    "rotation": [0.7071067811865476, 0, 0, 0.7071067811865476],
+                    "scale": [1, 2, 1]
+                }
             }
         ]
     }"#;
@@ -675,7 +688,7 @@ mod tests {
         let near = |a: DVec3, b: DVec3| (a - b).length() < 1e-9;
         let feq = |a: f64, b: f64| (a - b).abs() < 1e-9;
 
-        // Depth-first order: root (file node 1), child 3, grandchild 2, child 0.
+        // Depth-first order: root (file node 1), child 3, grandchild 2, child 0, child 4.
         let shape: Vec<_> = t
             .nodes
             .iter()
@@ -684,24 +697,31 @@ mod tests {
         assert_eq!(
             shape,
             vec![
-                (None, vec![1, 3], 0),
+                (None, vec![1, 3, 4], 0),
                 (Some(0), vec![2], 1),
                 (Some(1), vec![], 2),
+                (Some(0), vec![], 1),
                 (Some(0), vec![], 1),
             ]
         );
         let errors: Vec<_> = t.nodes.iter().map(|n| n.geometric_error).collect();
-        assert_eq!(errors, [8.0, 2.0, 0.0, 0.0]);
+        assert_eq!(errors, [8.0, 2.0, 0.0, 0.0, 1.0]);
         let refine: Vec<_> = t.nodes.iter().map(|n| n.refine).collect();
         // The grandchild inherits REPLACE from its parent, the matrix child ADD from the root.
         assert_eq!(
             refine,
-            [Refine::Add, Refine::Replace, Refine::Replace, Refine::Add]
+            [
+                Refine::Add,
+                Refine::Replace,
+                Refine::Replace,
+                Refine::Add,
+                Refine::Add
+            ]
         );
         let uris: Vec<_> = t.nodes.iter().map(|n| n.content_uri.as_deref()).collect();
         assert_eq!(
             uris,
-            [Some("a.glb"), None, Some("c.glb"), Some("sub/b.glb")]
+            [Some("a.glb"), None, Some("c.glb"), Some("sub/b.glb"), None]
         );
 
         // Root: world = T(1,2,3). Box size [2,4,6] → half extents 1, 2, 3 along x, y, z,
@@ -780,6 +800,30 @@ mod tests {
         assert!(near(
             mc.world_from_content.transform_point3(DVec3::ONE),
             DVec3::new(3.0, 0.0, 5.0)
+        ));
+
+        // Rotated volume child: world = T(1,2,3) · T(10,0,0) · Rz(+90°), so
+        // T(11,2,3) · Rz(+90°). Rz(+90°) maps x → y, y → −x, z → z.
+        // Volume = T(1,0,0) · Rx(+90°) · S(1,2,1) on box size [4,2,6]:
+        // half extents (2,1,3); S → (2,2,3); Rx(+90°) maps y → z, z → −y, so
+        // x 2, y 3, z 2, centred at (1,0,0). Then Rz(+90°): centre (0,1,0),
+        // half extents x 3, y 2, z 2. Then + (11,2,3): centre (11,3,3),
+        // box x [8,14], y [1,5], z [1,5], radius √(9+4+4) = √17.
+        // Without the volume rotation the half extents are x 2, y 2, z 3.
+        let rv = &t.nodes[4];
+        let (c, r) = rv.volume.bounding_sphere();
+        assert!(near(c, DVec3::new(11.0, 3.0, 3.0)), "{c}");
+        assert!(feq(r, 17f64.sqrt()), "{r}");
+        let d = |x, y, z| rv.volume.distance_to(DVec3::new(x, y, z));
+        assert!(feq(d(14.5, 3.0, 3.0), 0.5), "x face at 14");
+        assert!(feq(d(7.75, 3.0, 3.0), 0.25), "-x face at 8");
+        assert!(feq(d(11.0, 5.25, 3.0), 0.25), "y face at 5");
+        assert!(feq(d(11.0, 3.0, 5.75), 0.75), "z face at 5");
+        assert!(feq(d(11.0, 3.0, 0.5), 0.5), "-z face at 1");
+        let wc = rv.world_from_content;
+        assert!(near(
+            wc.transform_point3(DVec3::Y),
+            DVec3::new(10.0, 2.0, 3.0)
         ));
     }
 
