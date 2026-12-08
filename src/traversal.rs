@@ -1672,4 +1672,230 @@ mod tests {
         assert_eq!(map, vec![0, 1]);
         assert_eq!(tree.len(), 2);
     }
+
+    // ── Generated cases ──────────────────────────────────────────────────────
+
+    /// xorshift64*: a small seeded generator, so every generated case is the
+    /// same on every machine and every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn new(seed: u64) -> Self {
+            Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+        }
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+        /// Uniform in `[0, 1)`.
+        fn unit(&mut self) -> f64 {
+            (self.next() >> 11) as f64 / (1u64 << 53) as f64
+        }
+        fn range(&mut self, lo: f64, hi: f64) -> f64 {
+            lo + (hi - lo) * self.unit()
+        }
+        fn chance(&mut self, p: f64) -> bool {
+            self.unit() < p
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() % n as u64) as usize
+        }
+    }
+
+    /// One generated selection input.
+    struct Case {
+        tree: TileTree,
+        content: Vec<TileContent>,
+        history: History,
+        culled: Vec<bool>,
+        params: SelectParams,
+    }
+
+    /// A random tree (1–40 tiles; content-free nodes, ADD and REPLACE, mostly
+    /// halving geometric error with some non-monotone and NaN values), random
+    /// content states and frame history, random culling, and a random camera.
+    /// One seed in three marks every pending content tile with children as
+    /// refined last frame, so zoom-out protection fires wherever SSE stops.
+    fn generated_case(seed: u64) -> Case {
+        let mut rng = Rng::new(seed);
+        let n = 1 + rng.below(40);
+        let mut tree = TileTree::default();
+        for i in 0..n {
+            let parent = (i > 0).then(|| rng.below(i));
+            let (depth, parent_ge, parent_center, parent_radius) = match parent {
+                Some(p) => {
+                    let node = &tree.nodes[p];
+                    let (c, r) = node.volume.bounding_sphere();
+                    (node.depth + 1, node.geometric_error, c, r)
+                }
+                None => (0, 512.0, DVec3::ZERO, 1000.0),
+            };
+            let parent_ge = if parent_ge.is_finite() {
+                parent_ge
+            } else {
+                64.0
+            };
+            let geometric_error = if rng.chance(0.02) {
+                f64::NAN
+            } else if rng.chance(0.1) {
+                parent_ge * rng.range(0.5, 2.0)
+            } else {
+                parent_ge * rng.range(0.3, 0.7)
+            };
+            let offset = DVec3::new(
+                rng.range(-0.5, 0.5),
+                rng.range(-0.5, 0.5),
+                rng.range(-0.5, 0.5),
+            ) * parent_radius;
+            let radius = parent_radius * rng.range(0.3, 0.7);
+            let content_uri = rng.chance(0.8).then(|| "t.glb".to_string());
+            let refine = if rng.chance(0.15) {
+                Refine::Add
+            } else {
+                Refine::Replace
+            };
+            tree.nodes.push(TileNode {
+                parent,
+                children: vec![],
+                depth,
+                geometric_error,
+                refine,
+                content_uri,
+                volume: sphere(parent_center + offset, radius),
+                world_from_content: DMat4::IDENTITY,
+                world_from_tile: DMat4::IDENTITY,
+            });
+            if let Some(p) = parent {
+                tree.nodes[p].children.push(i);
+            }
+        }
+        let content: Vec<TileContent> = tree
+            .nodes
+            .iter()
+            .map(|node| {
+                if node.content_uri.is_none() {
+                    return TileContent::None;
+                }
+                let u = rng.unit();
+                if u < 0.45 {
+                    TileContent::Pending
+                } else if u < 0.85 {
+                    TileContent::Ready
+                } else {
+                    TileContent::Failed
+                }
+            })
+            .collect();
+        let mut history = History {
+            rendered: (0..n).map(|_| rng.chance(0.3)).collect(),
+            refined: (0..n).map(|_| rng.chance(0.3)).collect(),
+        };
+        if seed.is_multiple_of(3) {
+            for (i, node) in tree.nodes.iter().enumerate() {
+                if content[i] == TileContent::Pending && !node.children.is_empty() {
+                    history.refined[i] = true;
+                }
+            }
+        }
+        let culled = (0..n).map(|i| i > 0 && rng.chance(0.1)).collect();
+        let cam_pos = if rng.chance(0.2) {
+            tree.nodes[rng.below(n)].volume.bounding_sphere().0
+        } else {
+            DVec3::new(
+                rng.range(-1500.0, 1500.0),
+                rng.range(-1500.0, 1500.0),
+                rng.range(-1500.0, 1500.0),
+            )
+        };
+        let cam_forward = DVec3::new(
+            rng.range(-1.0, 1.0),
+            rng.range(-1.0, 1.0),
+            rng.range(-1.0, 1.0),
+        )
+        .normalize_or(DVec3::NEG_Z);
+        let params = SelectParams {
+            cam_pos,
+            cam_forward,
+            k_px: 1304.0,
+            sse_threshold_px: rng.range(4.0, 32.0),
+            detail_falloff_m: if rng.chance(0.3) {
+                rng.range(100.0, 3000.0)
+            } else {
+                0.0
+            },
+            cam_height_m: if rng.chance(0.2) {
+                rng.range(0.0, 500.0)
+            } else {
+                0.0
+            },
+        };
+        Case {
+            tree,
+            content,
+            history,
+            culled,
+            params,
+        }
+    }
+
+    /// FNV-1a over 64-bit words: written out so the pinned value never
+    /// depends on a std hasher that may change between releases.
+    struct Fnv(u64);
+
+    impl Fnv {
+        fn new() -> Self {
+            Fnv(0xcbf2_9ce4_8422_2325)
+        }
+        fn word(&mut self, v: u64) {
+            for b in v.to_le_bytes() {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+            }
+        }
+    }
+
+    /// Everything a selection decides: the render cut, every load request in
+    /// order (tile, tier, key bits), the refine and touch flags, coverage.
+    fn digest_selection(h: &mut Fnv, sel: &Selection) {
+        h.word(sel.render.len() as u64);
+        for &t in &sel.render {
+            h.word(t as u64);
+        }
+        h.word(sel.loads.len() as u64);
+        for req in &sel.loads {
+            h.word(req.tile as u64);
+            h.word(req.priority as u64);
+            h.word(req.key.to_bits());
+        }
+        for (&r, &t) in sel.refined.iter().zip(&sel.touched) {
+            h.word(u64::from(r) | u64::from(t) << 1);
+        }
+        h.word(u64::from(sel.covered));
+    }
+
+    /// Digest of `select` over 500 generated cases.
+    const PINNED_SELECTION_DIGEST: u64 = 0x2b04_5c1a_4fd9_d2a1;
+
+    /// Pins the selection of this release over many generated inputs, so a
+    /// later change to the traversal shows up here even where no hand-written
+    /// test looks.
+    #[test]
+    fn generated_selections_match_the_pinned_digest() {
+        let mut h = Fnv::new();
+        for seed in 0..500 {
+            let case = generated_case(seed);
+            let culled = |i: usize| case.culled[i];
+            let sel = select(
+                &case.tree,
+                &case.content,
+                &case.history,
+                &culled,
+                case.params,
+            );
+            digest_selection(&mut h, &sel);
+        }
+        assert_eq!(h.0, PINNED_SELECTION_DIGEST, "digest is {:#018x}", h.0);
+    }
 }
