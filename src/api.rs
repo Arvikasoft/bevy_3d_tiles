@@ -130,6 +130,85 @@ pub type TileTextureFn =
 #[derive(Resource, Default, Clone)]
 pub struct TileTextureHook(pub Option<Arc<TileTextureFn>>);
 
+/// The request-header hook signature: `(request URL)` → `(name, value)` pairs
+/// to add to that request.
+pub type TileRequestHeadersFn = dyn Fn(&str) -> Vec<(String, String)> + Send + Sync;
+
+/// Extra HTTP request headers for ONE tileset, for example `Authorization`.
+/// Set it on [`crate::Tiles3dAttach::request_headers`]: the headers belong to
+/// the URL of that attach and to nothing else, so a rebind of the same anchor
+/// to another tileset never carries them along.
+///
+/// **When and where it runs.** The crate calls the closure once per HTTP
+/// request of that tileset (each range read of an archive, each entry of an
+/// exploded tileset, each retry), so a short-lived token rotates as soon as
+/// the closure returns a new one. Native: on a crate worker thread, often on
+/// several at once (each request runs on its own), so it must be safe to call
+/// concurrently. Web: on the main thread, inside the fetch task. It must be
+/// cheap, must not block, and must not panic: on native a panic ends that
+/// request's thread; on the web (`wasm32-unknown-unknown`) it aborts the
+/// module. Refresh a
+/// token before it expires: a `401` or `403` is a terminal failure for that
+/// tile.
+///
+/// **What it receives.** The URL the crate is about to request. For an
+/// exploded tileset that is the entry URL with the tileset's root query and
+/// without a fragment: absolute when the tileset URL is absolute; on the web a
+/// relative tileset URL gives a relative one (`/tiles/c/1.glb?sig=…`). For a
+/// `.3tz` archive it is the archive URL exactly as given in `url`.
+///
+/// **Where headers go.** Every content URI in the tileset JSON is joined as
+/// a path under the tileset URL, and no request that carries the root query
+/// or the headers leaves the tileset's host. An absolute content URL
+/// (`https://other.example/x`, `//host/x`) is not fetched from its own host
+/// but requested under the tileset URL, with the root query and the headers.
+/// For an absolute tileset URL every request stays on its host. Two kinds of
+/// URI are requested without the root query and the headers, and the closure
+/// is not called for them: a URI with a control character other than tab, CR
+/// or LF; and, on the web with a relative tileset URL, a URI that the browser
+/// reads as another host (`/\host/x`, tab or newline forms). For a tileset at
+/// the page's root path such a URI is still requested from that other host,
+/// as before, but without any credential. An exploded tileset at a protocol-relative URL
+/// (`//cdn.example/tileset.json`) never gets them: use an absolute URL.
+/// Every request of a `.3tz` archive goes to the archive URL as given, so
+/// each one gets them. The closure is never called for a local file or for a
+/// Google Photorealistic 3D Tiles attach (`p3dt: Some`), which has its own
+/// key.
+///
+/// **What it may return.** `(name, value)` pairs; an empty vec adds nothing.
+/// A name that is not an HTTP token, a repeated name, a value with a byte
+/// outside visible ASCII, space and tab (CR, LF, NUL, non-ASCII), `Range`
+/// (the crate owns it) or a name the browser reserves (`Host`, `Cookie`,
+/// `Origin`, `Referer`, `Content-Length`, `Proxy-*`, `Sec-*`, …) fails that
+/// request at once with a terminal [`crate::fetch::FetchError::Io`]. It is not
+/// retried, and the crate never panics on it.
+///
+/// **Redirects.** Native: a redirect to another scheme, host or port is not
+/// followed when headers were sent (the request fails with the `3xx`
+/// status); a same-origin redirect is followed with the headers; the crate
+/// never sends `Referer`. Web: the browser follows redirects and the crate
+/// cannot see them. The browser drops `Authorization` on a cross-origin
+/// redirect but sends any other custom header on, so put a secret in
+/// `Authorization` on the web.
+///
+/// **Web preflight.** Any custom header makes every cross-origin tile request
+/// a CORS preflighted one: the tile server must answer `OPTIONS` and list the
+/// header in `Access-Control-Allow-Headers`.
+///
+/// **Cache.** A tileset with headers never reads or writes the persistent web
+/// content cache, so content fetched with a credential is never served to a
+/// later attach without one.
+///
+/// `Debug` prints `TileRequestHeaders(..)`, never a header value.
+#[derive(Clone)]
+pub struct TileRequestHeaders(pub Arc<TileRequestHeadersFn>);
+
+impl std::fmt::Debug for TileRequestHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TileRequestHeaders(..)")
+    }
+}
+
 /// The ECEF→world transform the host supplies so the crate can place
 /// planet-georeferenced tilesets (a `region` root, a planetary-scale bounding
 /// volume, or Google Photorealistic 3D Tiles) into the app's local world frame.

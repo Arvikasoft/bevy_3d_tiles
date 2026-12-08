@@ -28,6 +28,7 @@
 use md5::{Digest, Md5};
 
 use super::fetch::{AbortHandle, ByteSource, FetchError};
+use crate::api::TileRequestHeaders;
 
 /// The mandated index filename (and its fixed 15-byte length).
 const INDEX_NAME: &[u8] = b"@3dtilesIndex1@";
@@ -390,6 +391,9 @@ pub struct Archive3tz {
     /// the index entry itself), sorted ascending — `span_of` derives each
     /// entry's exact byte span from its successor, enabling single-GET reads.
     offsets: Vec<u64>,
+    /// The host's request headers, sent with every ranged read of an HTTP
+    /// source ([`Self::open_with`]).
+    headers: Option<TileRequestHeaders>,
 }
 
 impl Archive3tz {
@@ -398,9 +402,20 @@ impl Archive3tz {
     /// speculative head read (front-packed tileset.json and root tile). Extra
     /// ranged reads happen only when a section outruns its window.
     pub async fn open(source: ByteSource) -> Result<Self, ArchiveError> {
+        Self::open_with(source, None).await
+    }
+
+    /// [`Self::open`] with request headers for every ranged read of an HTTP
+    /// source, this open's and every later entry read's (see
+    /// [`TileRequestHeaders`]).
+    pub(crate) async fn open_with(
+        source: ByteSource,
+        headers: Option<TileRequestHeaders>,
+    ) -> Result<Self, ArchiveError> {
+        let h = headers.as_ref();
         let (suffix, head) = bevy::tasks::futures_lite::future::zip(
-            source.read_suffix(OPEN_TAIL_BYTES),
-            source.read_prefix(OPEN_HEAD_BYTES),
+            source.read_suffix_with(OPEN_TAIL_BYTES, h),
+            source.read_prefix_with(OPEN_HEAD_BYTES, h),
         )
         .await;
         let (tail, size) = suffix?;
@@ -421,7 +436,7 @@ impl Archive3tz {
                     .ok_or_else(|| ArchiveError::Corrupt("ZIP64 EOCD out of tail".into()))?
                     .to_vec()
             } else {
-                self_read(&source, rec_abs, 56, size).await?
+                self_read(&source, rec_abs, 56, size, h).await?
             };
             if rec[0..4] != [0x50, 0x4B, 0x06, 0x06] {
                 return Err(ArchiveError::Corrupt("bad ZIP64 EOCD signature".into()));
@@ -437,7 +452,7 @@ impl Archive3tz {
             find_index_cd_entry(&tail, tail_abs, cd_end_abs)?
         } else {
             let scan_start = cd_offset.max(cd_end_abs.saturating_sub(OPEN_TAIL_BYTES));
-            let buf = self_read(&source, scan_start, cd_end_abs - scan_start, size).await?;
+            let buf = self_read(&source, scan_start, cd_end_abs - scan_start, size, h).await?;
             find_index_cd_entry(&buf, scan_start, cd_end_abs)?
         };
         if entry.method != 0 {
@@ -461,7 +476,7 @@ impl Archive3tz {
         let data = match data {
             Some(d) => d,
             None => {
-                let raw = read_entry_at(&source, size, entry.local_offset, INDEX_NAME, None)
+                let raw = read_entry_at(&source, size, entry.local_offset, INDEX_NAME, None, h)
                     .await?
                     .ok_or(ArchiveError::NoIndex)?;
                 raw.data
@@ -486,6 +501,7 @@ impl Archive3tz {
             index,
             head,
             offsets,
+            headers,
         })
     }
 
@@ -506,6 +522,11 @@ impl Archive3tz {
     /// The archive's underlying byte source (URL identity for cache keying).
     pub fn source(&self) -> &ByteSource {
         &self.source
+    }
+
+    /// Whether the archive was opened with request headers.
+    pub(crate) fn has_request_headers(&self) -> bool {
+        self.headers.is_some()
     }
 
     /// Read + decompress one entry by archive path. Two range-GETs (one when
@@ -568,7 +589,15 @@ impl Archive3tz {
         }
         // Exact-span path: one GET for header + data.
         if let Some(span) = self.span_of(offset) {
-            let window = self_read_abortable(&self.source, offset, span, self.size, abort).await?;
+            let window = self_read_abortable(
+                &self.source,
+                offset,
+                span,
+                self.size,
+                abort,
+                self.headers.as_ref(),
+            )
+            .await?;
             let header = parse_local_header(&window)?;
             if header.name != expected_name {
                 return Ok(None);
@@ -590,6 +619,7 @@ impl Archive3tz {
                     comp_size,
                     self.size,
                     abort,
+                    self.headers.as_ref(),
                 )
                 .await?;
                 if data.len() as u64 == comp_size {
@@ -601,7 +631,15 @@ impl Archive3tz {
             }
         }
         // Legacy fallback: header over-fetch, then data.
-        read_entry_at(&self.source, self.size, offset, expected_name, abort).await
+        read_entry_at(
+            &self.source,
+            self.size,
+            offset,
+            expected_name,
+            abort,
+            self.headers.as_ref(),
+        )
+        .await
     }
 }
 
@@ -616,8 +654,9 @@ async fn self_read(
     start: u64,
     len: u64,
     size: u64,
+    headers: Option<&TileRequestHeaders>,
 ) -> Result<Vec<u8>, ArchiveError> {
-    self_read_abortable(source, start, len, size, None).await
+    self_read_abortable(source, start, len, size, None, headers).await
 }
 
 /// Clamped range read with an optional cancellation token.
@@ -627,9 +666,10 @@ async fn self_read_abortable(
     len: u64,
     size: u64,
     abort: Option<&AbortHandle>,
+    headers: Option<&TileRequestHeaders>,
 ) -> Result<Vec<u8>, ArchiveError> {
     let len = len.min(size.saturating_sub(start));
-    Ok(source.read_abortable(start, len, abort).await?)
+    Ok(source.read_with(start, len, abort, headers).await?)
 }
 
 /// Fetch + parse the entry at a Local-File-Header offset; `None` when the
@@ -640,8 +680,9 @@ async fn read_entry_at(
     offset: u64,
     expected_name: &[u8],
     abort: Option<&AbortHandle>,
+    headers: Option<&TileRequestHeaders>,
 ) -> Result<Option<RawEntry>, ArchiveError> {
-    let window = self_read_abortable(source, offset, LFH_OVERFETCH, size, abort).await?;
+    let window = self_read_abortable(source, offset, LFH_OVERFETCH, size, abort, headers).await?;
     let header = parse_local_header(&window)?;
     if header.name != expected_name {
         return Ok(None);
@@ -656,7 +697,15 @@ async fn read_entry_at(
     let data = if in_window_end <= window.len() {
         window[in_window_start..in_window_end].to_vec()
     } else {
-        self_read_abortable(source, offset + header.data_rel, comp_size, size, abort).await?
+        self_read_abortable(
+            source,
+            offset + header.data_rel,
+            comp_size,
+            size,
+            abort,
+            headers,
+        )
+        .await?
     };
     if data.len() as u64 != comp_size {
         return Err(ArchiveError::Corrupt(format!(
@@ -975,5 +1024,63 @@ mod tests {
         assert_eq!(zip64_extra_field(&extra, 1), Some(222));
         assert_eq!(zip64_extra_field(&extra, 2), None);
         assert_eq!(zip64_extra_field(&[], 0), None);
+    }
+}
+
+/// Fixtures shared with the HTTP request tests in `fetch.rs`.
+#[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    /// An archive whose `content/far.glb` lies outside both open windows (the
+    /// head and the tail), so reading it costs one ranged request. Returns the
+    /// archive, that entry's bytes, and that request's `Range` value.
+    pub fn far_entry_archive() -> (Vec<u8>, Vec<u8>, String) {
+        let filler = vec![0xABu8; 600_000];
+        let far = b"far-tile-payload".repeat(100);
+        let tail_guard = vec![0xCDu8; 600_000];
+        let archive = write_3tz(
+            &[
+                ("tileset.json", b"{}".as_slice(), false),
+                ("content/filler.bin", filler.as_slice(), false),
+                ("content/far.glb", far.as_slice(), false),
+                ("content/tail_guard.bin", tail_guard.as_slice(), false),
+            ],
+            b"",
+        );
+        let opened = bevy::tasks::block_on(Archive3tz::open(ByteSource::Mem(std::sync::Arc::new(
+            archive.clone(),
+        ))))
+        .unwrap();
+        let offset = opened.index().lookup(&normalize_path("content/far.glb"))[0];
+        let span = opened.span_of(offset).unwrap();
+        let range = format!("bytes={offset}-{}", offset + span - 1);
+        (archive, far, range)
+    }
+
+    /// [`far_entry_archive`] with `content/far.glb`'s local header claiming
+    /// a compressed size as long as the whole archive, so a read takes the
+    /// exact span, then a follow-up data read, then the header-then-data
+    /// fallback, and fails. Returns the archive and the `Range` values of
+    /// those four requests.
+    pub fn oversized_entry_archive() -> (Vec<u8>, Vec<String>) {
+        let (mut archive, _, _) = far_entry_archive();
+        let opened = bevy::tasks::block_on(Archive3tz::open(ByteSource::Mem(std::sync::Arc::new(
+            archive.clone(),
+        ))))
+        .unwrap();
+        let offset = opened.index().lookup(&normalize_path("content/far.glb"))[0];
+        let span = opened.span_of(offset).unwrap();
+        let at = offset as usize;
+        let data = offset + parse_local_header(&archive[at..]).unwrap().data_rel;
+        let total = archive.len() as u64;
+        archive[at + 18..at + 22].copy_from_slice(&(total as u32).to_le_bytes());
+        let ranges = vec![
+            format!("bytes={offset}-{}", offset + span - 1),
+            format!("bytes={data}-{}", total - 1),
+            format!("bytes={offset}-{}", offset + LFH_OVERFETCH - 1),
+            format!("bytes={data}-{}", total - 1),
+        ];
+        (archive, ranges)
     }
 }

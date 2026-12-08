@@ -88,7 +88,8 @@ fn main() {
                 anchor,
                 url: "https://example.com/asset.3tz".into(), // or …/tileset.json
                 label: "my tileset".into(),
-                // local transform, owner id, P3DT session, per-set SSE override
+                // local transform, owner id, P3DT session, per-set SSE override,
+                // request headers
                 ..default()
             });
         })
@@ -123,8 +124,84 @@ optional seams wire it into a host app:
 | `HiddenTileFeatures` (Resource) | hide `EXT_mesh_features` features by resolved owner id; affected tiles are re-cut on the GPU in place |
 | `TileSseMultiplier` (Component) | per-set refine-threshold dial on the anchor — coarsen ground/background sets without touching the twins |
 | `PointTileMaterial` (Resource, `points`) | own the point material (sizing/shading) |
+| `Tiles3dAttach::request_headers` (field) | send your own HTTP headers (`Authorization`, …) with one tileset's requests |
 
 All have inert defaults — a standalone viewer can ignore every one of them.
+
+## Signed URLs and request headers
+
+The query of an exploded tileset URL (a signature, a token, `?v=42`) rides on
+every request of that tileset: `tileset.json`, every content file, and
+external tilesets with their children. The crate neither decodes nor
+re-encodes it (the URL parser still percent-encodes a character that is not
+allowed raw in a query, such as a space or `"`), and a content URI's own
+value for a parameter wins. A packed `.3tz` URL already
+sends its query with every ranged read.
+
+For credentials that belong in a header, set `request_headers` on the attach.
+The crate asks the closure once per request, so a short-lived token rotates as
+soon as you swap it:
+
+```rust,no_run
+use std::sync::{Arc, PoisonError, RwLock};
+use bevy::prelude::*;
+use bevy_3d_tiles::{TileRequestHeaders, Tiles3dAttach};
+
+/// Refreshed by your own auth code, before the token expires.
+#[derive(Resource, Clone)]
+struct TileToken(Arc<RwLock<String>>);
+
+fn attach(mut commands: Commands, mut attach: MessageWriter<Tiles3dAttach>, token: Res<TileToken>) {
+    let token = token.0.clone();
+    let anchor = commands.spawn((Transform::IDENTITY, Visibility::default())).id();
+    attach.write(Tiles3dAttach {
+        anchor,
+        url: "https://tiles.example.com/site/tileset.json?v=42".into(),
+        request_headers: Some(TileRequestHeaders(Arc::new(move |_url| {
+            let token = token.read().unwrap_or_else(PoisonError::into_inner);
+            vec![("Authorization".into(), format!("Bearer {token}"))]
+        }))),
+        ..default()
+    });
+}
+```
+
+What to know:
+
+- **Credentials stay on the tileset's host.** Every content URI is joined as
+  a path under the tileset URL, and no request that carries the root query or
+  the headers leaves the tileset's host. An absolute content URL
+  (`https://other.example/x`, `//host/x`) is not fetched from its own host
+  but requested under the tileset URL, with the root query and the headers.
+  For an absolute tileset URL every request stays on its host. Two kinds of
+  URI are requested without the root query and the headers, and the closure
+  is not called for them: a URI with a control character other than tab, CR
+  or LF; and, on the web with a relative tileset URL, a URI that the browser
+  reads as another host (`/\host/x`, tab or newline forms). For a tileset at
+  the page's root path such a URI is still requested from that other host,
+  as before, but without any credential. An exploded tileset at a
+  protocol-relative URL (`//cdn.example/…`) gets no credentials: use an
+  absolute one. A `.3tz` archive's requests all go to its own URL as given,
+  with the headers.
+- **One tileset only.** The headers belong to that attach. A rebind of the
+  anchor to another URL does not inherit them, and a Google Photorealistic 3D
+  Tiles attach (`p3dt: Some`) never calls them.
+- **The closure** runs on a worker thread on native (several requests can
+  call it at the same time) and on the main thread on the web, once per
+  request and retry. Keep it cheap, non-blocking and
+  panic-free. A header the crate cannot send (CR/LF or non-ASCII in a value, a
+  name that is not a token or repeats, `Range`, a browser-reserved name such
+  as `Host` or `Cookie`) fails that request with a terminal error. A `401` is
+  terminal for that tile, so refresh before expiry.
+- **On the web** any custom header makes each cross-origin request
+  preflighted: the server must answer `OPTIONS` and allow the header in
+  `Access-Control-Allow-Headers`. The browser follows redirects itself and
+  drops only `Authorization` on a cross-origin one, so put a secret there.
+  On native, a redirect to another origin is not followed when headers were
+  sent, and `Referer` is never sent.
+- **Cache.** A tileset with a root query or with headers skips the persistent
+  web content cache (a `.3tz` keeps its cache unless it has headers). Log
+  lines, errors and `Debug` output show URLs without their query.
 
 ## Cargo features
 
@@ -169,6 +246,29 @@ attribution lines whenever tiles are visible, and bring your own API key
 | 0.1 – 0.2 | 0.18 |
 
 ## Upgrading
+
+### Unreleased (on top of 0.6.0)
+
+- **`Tiles3dAttach` has a new field, `request_headers`.** A struct literal
+  that lists every field stops compiling: add `..default()` (or
+  `request_headers: None`). Literals that already end in `..default()` are
+  unaffected. New public items: `TileRequestHeaders`, `TileRequestHeadersFn`.
+- An exploded tileset URL with a query or a fragment now loads; before, the
+  query or the fragment broke the entry URLs. A tileset with a query skips the
+  persistent web content cache.
+- On native the crate never sends `Referer`, also on redirects.
+- Log lines, the tileset root entity's `Name`, `FetchError` messages and the
+  `Debug` output of `Tiles3dAttach`, `ByteSource` and `ExplodedBase` show URLs
+  without their query, fragment or userinfo; `ByteSource::Mem` prints its
+  length instead of its bytes.
+- An entry URI with `..`, `%2e`, `\` or a control character is no longer
+  stored in the web content cache (the cache would have filed it under
+  another entry's key). In a `.3tz` the same holds for `#`, `%`, a space and
+  a `.` path segment, and a fragment of the archive URL no longer reaches the
+  key.
+- The `Debug` output of `P3dtParams` no longer shows the API key.
+- On the web a failed fetch's error names the JS error type and the URL
+  without its query, instead of the browser's message.
 
 ### 0.5.x → 0.6.0
 
