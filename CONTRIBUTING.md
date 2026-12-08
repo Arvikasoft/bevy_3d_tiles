@@ -5,7 +5,7 @@ welcome.
 
 ## Before you open a pull request
 
-Run the checks that CI runs:
+Run the main checks that CI runs:
 
 ```sh
 cargo fmt --check
