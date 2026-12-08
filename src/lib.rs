@@ -84,14 +84,16 @@ pub use bevy_3d_tiles_prepare::meshopt;
 pub use api::PointTileMaterial;
 pub use api::{
     EcefOrigin, TileFeaturePick, TileFeatureResolver, TileGeometry, TileOwner, TilePrepareFn,
-    TilePrepareHook, TilePriorityClass, TileSseMultiplier, TileTextureFn, TileTextureHook,
-    Tiles3dCamera, Tiles3dSet,
+    TilePrepareHook, TilePriorityClass, TileRequestHeaders, TileRequestHeadersFn,
+    TileSseMultiplier, TileTextureFn, TileTextureHook, Tiles3dCamera, Tiles3dSet,
 };
 pub use pick::{HiddenTileFeatures, TilePickMesh};
 
 use archive::Archive3tz;
 use content::{DecodedItem, DecodedPrimitive, DecodedTile};
-use fetch::{BudgetCounter, ByteSource, ExplodedBase, LiveSession, TilesetSource};
+#[cfg(test)]
+use fetch::ExplodedBase;
+use fetch::{BudgetCounter, ByteSource, LiveSession, TilesetSource};
 use index_writes::TileIndexQueue;
 use pick::FeatureOwners;
 use traversal::{History, SelectParams, TileContent, TileTree, TreeFrame, ZUP_TO_BEVY};
@@ -255,7 +257,9 @@ impl Default for Tiles3dConfig {
 }
 
 /// Google P3DT per-layer config, denormalized from the project row.
-#[derive(Debug, Clone)]
+///
+/// `Debug` prints `api_key: ".."`, never the key.
+#[derive(Clone)]
 pub struct P3dtParams {
     /// Org's Map Tiles API key (client-visible by design).
     pub api_key: String,
@@ -265,10 +269,21 @@ pub struct P3dtParams {
     pub daily_request_cap: u32,
 }
 
+impl std::fmt::Debug for P3dtParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("P3dtParams")
+            .field("api_key", &"..")
+            .field("daily_request_cap", &self.daily_request_cap)
+            .finish()
+    }
+}
+
 /// Attach a streaming tileset under an anchor entity (resolver routing — sent
 /// by the host's asset loader for `"3dtiles"` renditions, and by the layers
 /// resolver for world layers).
-#[derive(Message, Debug, Clone)]
+///
+/// `Debug` prints `url` without its query, fragment or userinfo.
+#[derive(Message, Clone)]
 pub struct Tiles3dAttach {
     /// Entity the tileset root parents under (twin entity / preview root).
     /// Tile placement = anchor's world transform × `local` × tile transforms.
@@ -276,7 +291,11 @@ pub struct Tiles3dAttach {
     /// place themselves via the project origin's ENU frame; the anchor only
     /// scopes their lifecycle (detach-by-anchor, GC).
     pub anchor: Entity,
-    /// `.3tz` blob URL (SAS-signed) or an exploded `tileset.json` URL.
+    /// `.3tz` blob URL (SAS-signed) or an exploded `tileset.json` URL. The
+    /// query of an exploded URL (a signature, a token, a version) rides only
+    /// on requests of the tileset to the same scheme, host and port, external
+    /// tilesets included ([`TileRequestHeaders`] lists the entry URIs that
+    /// get no credential); an entry URI's own value for a parameter wins. Such a tileset skips the persistent web content cache.
     pub url: String,
     /// Per-rendition correction transform (pivot/facing/unit fix-up).
     pub local: Transform,
@@ -315,6 +334,27 @@ pub struct Tiles3dAttach {
     /// main-world indices stay PRISTINE while [`HiddenTileFeatures`] cuts the GPU
     /// copy, so pick through [`TilePickMesh`] even then.
     pub main_world_meshes: bool,
+    /// Extra HTTP request headers for this tileset's requests (for example
+    /// `Authorization`), asked for per request. They go only to the scheme,
+    /// host and port of `url`; the contract is on [`TileRequestHeaders`].
+    /// Ignored, and never called, when `p3dt` is `Some`. Default `None`.
+    pub request_headers: Option<TileRequestHeaders>,
+}
+
+impl std::fmt::Debug for Tiles3dAttach {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tiles3dAttach")
+            .field("anchor", &self.anchor)
+            .field("url", &fetch::redact_url(&self.url))
+            .field("local", &self.local)
+            .field("owner_id", &self.owner_id)
+            .field("label", &self.label)
+            .field("p3dt", &self.p3dt)
+            .field("sse_threshold_px", &self.sse_threshold_px)
+            .field("main_world_meshes", &self.main_world_meshes)
+            .field("request_headers", &self.request_headers)
+            .finish()
+    }
 }
 
 /// Everything empty / `None`, anchored to `Entity::PLACEHOLDER`: set `anchor`
@@ -331,6 +371,7 @@ impl Default for Tiles3dAttach {
             p3dt: None,
             sse_threshold_px: None,
             main_world_meshes: false,
+            request_headers: None,
         }
     }
 }
@@ -484,6 +525,8 @@ pub struct ActiveTileset {
     sse_threshold_px: Option<f64>,
     /// [`Tiles3dAttach::main_world_meshes`].
     main_world_meshes: bool,
+    /// [`Tiles3dAttach::request_headers`] (`None` for a P3DT set).
+    request_headers: Option<TileRequestHeaders>,
     /// Whether the anchor's placeholder cube has been stripped yet.
     placeholder_cleared: bool,
     /// Last logged render-cut shape `(tiles, min_depth, max_depth)` —
@@ -799,6 +842,7 @@ struct AttachTarget {
     owner_id: Option<String>,
     sse_threshold_px: Option<f64>,
     main_world_meshes: bool,
+    request_headers: Option<TileRequestHeaders>,
 }
 
 /// What one tile's content fetch produced.
@@ -937,7 +981,10 @@ fn init_dev_tileset(channel: Res<Tiles3dChannel>) {
     } else {
         spec
     };
-    info!("tiles3d: dev trigger — opening {spec}");
+    info!(
+        "tiles3d: dev trigger — opening {}",
+        fetch::redact_url(&spec)
+    );
     spawn_tileset_open(spec, None, None, channel.tx.clone());
 }
 
@@ -976,7 +1023,9 @@ fn apply_attach_detach(
         }
         info!(
             "tiles3d: attaching {} ({}) to {:?}",
-            msg.label, msg.url, msg.anchor
+            msg.label,
+            fetch::redact_url(&msg.url),
+            msg.anchor
         );
         sets.pending_anchors.insert(msg.anchor);
         spawn_tileset_open(
@@ -988,6 +1037,9 @@ fn apply_attach_detach(
                 owner_id: msg.owner_id.clone(),
                 sse_threshold_px: msg.sse_threshold_px,
                 main_world_meshes: msg.main_world_meshes,
+                // A P3DT source has its own key: the host's headers never
+                // reach it.
+                request_headers: msg.request_headers.clone().filter(|_| msg.p3dt.is_none()),
             }),
             channel.tx.clone(),
         );
@@ -1012,28 +1064,28 @@ fn spawn_tileset_open(
     tx: crossbeam_channel::Sender<Tiles3dMsg>,
 ) {
     fetch::spawn_io(async move {
-        let result = open_tileset(&spec, p3dt).await;
+        let headers = attach.as_ref().and_then(|a| a.request_headers.clone());
+        let result = open_tileset(&spec, p3dt, headers).await;
         let _ = tx.send(Tiles3dMsg::TilesetOpened {
-            label: spec,
+            label: fetch::redact_url(&spec).into_owned(),
             attach,
             result,
         });
     });
 }
 
+/// Whether a spec is a URL: `http(s)://` anywhere, and every spec on the web
+/// (a relative path is a same-origin URL in the browser). On native anything
+/// else is a local path.
+fn is_url_spec(spec: &str) -> bool {
+    cfg!(target_arch = "wasm32") || spec.starts_with("http://") || spec.starts_with("https://")
+}
+
 fn byte_source_for(spec: &str) -> ByteSource {
-    if spec.starts_with("http://") || spec.starts_with("https://") {
+    if is_url_spec(spec) {
         ByteSource::Http(spec.to_string())
     } else {
-        #[cfg(target_arch = "wasm32")]
-        {
-            // Relative paths are same-origin URLs in the browser.
-            ByteSource::Http(spec.to_string())
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            ByteSource::File(spec.into())
-        }
+        ByteSource::File(spec.into())
     }
 }
 
@@ -1090,9 +1142,11 @@ fn adopt_session(live: &LiveSession, tileset: &schema::Tileset) {
     }
 }
 
+/// `headers` must be `None` for a P3DT attach (the caller drops them).
 async fn open_tileset(
     spec: &str,
     p3dt: Option<P3dtParams>,
+    headers: Option<TileRequestHeaders>,
 ) -> Result<(TilesetSource, Box<schema::Tileset>), String> {
     if let Some(p3dt) = p3dt {
         // Live sessioned endpoint (Google P3DT): keyed, budget-capped,
@@ -1109,30 +1163,16 @@ async fn open_tileset(
         return Ok((source, Box::new(tileset)));
     }
     let source = if is_archive_spec(spec) {
-        let archive = Archive3tz::open(byte_source_for(spec))
+        let archive = Archive3tz::open_with(byte_source_for(spec), headers.clone())
             .await
             .map_err(|e| format!("open 3tz: {e}"))?;
         TilesetSource::Archive(Arc::new(archive))
     } else {
         // `…/tileset.json` (or a bare base): entries resolve against the base.
-        let base = spec.strip_suffix("tileset.json").unwrap_or(spec);
-        let base = base.trim_end_matches('/');
-        let exploded = if base.starts_with("http://") || base.starts_with("https://") {
-            ExplodedBase::Url(base.to_string())
-        } else {
-            #[cfg(target_arch = "wasm32")]
-            {
-                ExplodedBase::Url(base.to_string())
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                ExplodedBase::Dir(base.into())
-            }
-        };
-        TilesetSource::Exploded(exploded)
+        TilesetSource::Exploded(fetch::exploded_base(spec, is_url_spec(spec)))
     };
     let bytes = source
-        .read_entry_cached("tileset.json", None)
+        .read_entry_cached_with("tileset.json", None, headers.as_ref())
         .await
         .map_err(|e| format!("fetch tileset.json: {e}"))?;
     let tileset = schema::parse_tileset(&bytes).map_err(|e| format!("parse tileset.json: {e}"))?;
@@ -1255,6 +1295,9 @@ fn receive_tiles3d(
                                 main_world_meshes: attach
                                     .as_ref()
                                     .is_some_and(|a| a.main_world_meshes),
+                                request_headers: attach
+                                    .as_ref()
+                                    .and_then(|a| a.request_headers.clone()),
                                 owner_id: attach.and_then(|a| a.owner_id),
                                 placeholder_cleared: false,
                                 last_cut: None,
@@ -2903,6 +2946,7 @@ fn drive_tiles3d(
         any_in_flight = true;
         let abort = fetch::register_abort(generation);
         let source = set.source.clone();
+        let headers = set.request_headers.clone();
         let tx = channel.tx.clone();
         let set_id = set.id;
         let georeferenced = matches!(set.frame, SetFrame::Ecef { .. });
@@ -2914,7 +2958,10 @@ fn drive_tiles3d(
             // External tilesets are detected by CONTENT, not URI — P3DT
             // serves subtree JSON and GLBs from the same extensionless
             // /files/<id> namespace.
-            let result = match source.read_entry_cached(&uri, Some(&abort)).await {
+            let result = match source
+                .read_entry_cached_with(&uri, Some(&abort), headers.as_ref())
+                .await
+            {
                 Ok(bytes) if looks_like_external_tileset(&bytes) => schema::parse_tileset(&bytes)
                     .map(|ts| TileOutput::Subtree(Box::new(ts)))
                     .map_err(|e| format!("parse external tileset: {e}")),
@@ -3587,6 +3634,7 @@ mod tests {
             owner_id: None,
             sse_threshold_px: None,
             main_world_meshes: false,
+            request_headers: None,
             placeholder_cleared: true,
             last_cut: None,
             frame,
@@ -5240,5 +5288,142 @@ mod tests {
         fetch::unregister_abort(987_654);
         // Unregistered generations are no-ops.
         fetch::trigger_abort(987_654);
+    }
+
+    /// Request headers travel with the attach that names them. A rebind
+    /// of the same anchor to another tileset without headers sends none, and
+    /// a P3DT attach never calls them.
+    #[test]
+    fn request_headers_belong_to_their_attach() {
+        use bevy::ecs::message::Messages;
+        use fetch::test_http::{bearer, ok, serve};
+        let (base, seen) = serve(|_| ok(b"{}"));
+        let mut world = World::new();
+        world.init_resource::<Tiles3dChannel>();
+        world.init_resource::<Tiles3dSets>();
+        world.init_resource::<Messages<Tiles3dAttach>>();
+        world.init_resource::<Messages<Tiles3dDetach>>();
+        let system = world.register_system(apply_attach_detach);
+        // Run the intake, then wait for the open it started; returns whether
+        // the open kept headers for the set's later requests.
+        let run = |world: &mut World| {
+            world.run_system(system).unwrap();
+            let msg = world.resource::<Tiles3dChannel>().rx.recv().unwrap();
+            let Tiles3dMsg::TilesetOpened { attach, .. } = msg else {
+                panic!("not an open");
+            };
+            attach.unwrap().request_headers.is_some()
+        };
+        let anchor = world.spawn_empty().id();
+        let (hook, calls) = bearer("PRIVATE");
+        world.write_message(Tiles3dAttach {
+            anchor,
+            url: format!("{base}/a/tileset.json"),
+            request_headers: Some(hook.clone()),
+            ..default()
+        });
+        assert!(run(&mut world));
+        world.write_message(Tiles3dDetach { anchor });
+        world.write_message(Tiles3dAttach {
+            anchor,
+            url: format!("{base}/b/tileset.json"),
+            ..default()
+        });
+        assert!(!run(&mut world));
+        let live = world.spawn_empty().id();
+        world.write_message(Tiles3dAttach {
+            anchor: live,
+            url: format!("{base}/root.json"),
+            p3dt: Some(P3dtParams {
+                api_key: "KEY".into(),
+                daily_request_cap: 0,
+            }),
+            request_headers: Some(hook),
+            ..default()
+        });
+        assert!(!run(&mut world), "a P3DT set keeps no headers");
+        let seen: Vec<_> = seen.try_iter().collect();
+        let targets: Vec<_> = seen.iter().map(|s| s.target.as_str()).collect();
+        assert_eq!(
+            targets,
+            ["/a/tileset.json", "/b/tileset.json", "/root.json?key=KEY"]
+        );
+        let auth: Vec<_> = seen.iter().map(|s| s.header("authorization")).collect();
+        assert_eq!(auth, [Some("Bearer PRIVATE"), None, None]);
+        assert_eq!(calls.lock().unwrap().len(), 1);
+    }
+
+    /// The attach message's `Debug` shows its URL without the query.
+    #[test]
+    fn attach_debug_hides_the_query() {
+        let attach = Tiles3dAttach {
+            url: "https://user:pw@h/t/tileset.json?sig=SECRET".into(),
+            request_headers: Some(TileRequestHeaders(Arc::new(|_| {
+                vec![("Authorization".into(), "Bearer SECRET".into())]
+            }))),
+            ..default()
+        };
+        let text = format!("{attach:?}");
+        assert!(text.contains("https://h/t/tileset.json"), "{text}");
+        assert!(!text.contains("SECRET") && !text.contains("pw"), "{text}");
+        let live = Tiles3dAttach {
+            p3dt: Some(P3dtParams {
+                api_key: "SECRET".into(),
+                daily_request_cap: 7,
+            }),
+            ..default()
+        };
+        let text = format!("{live:?}");
+        assert!(text.contains("daily_request_cap: 7"), "{text}");
+        assert!(!text.contains("SECRET"), "{text}");
+    }
+
+    /// The headers of an attach reach the set's content requests, not just
+    /// the open of its tileset.json.
+    #[test]
+    fn content_requests_carry_the_attach_headers() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fetch::test_http::{bearer, ok, serve};
+        let tileset = br#"{"asset":{"version":"1.1"},"geometricError":100,
+            "root":{"boundingVolume":{"sphere":[0,0,0,10]},"geometricError":100,
+            "refine":"REPLACE","content":{"uri":"c/1.glb"}}}"#;
+        let (base, seen) = serve(move |s| {
+            if s.target.contains("tileset.json") {
+                ok(tileset)
+            } else {
+                ("404 Not Found".into(), Vec::new(), Vec::new())
+            }
+        });
+        let mut app = despawn_test_app(test_config());
+        let world = app.world_mut();
+        world.spawn((
+            Camera::default(),
+            Projection::default(),
+            Frustum::default(),
+            GlobalTransform::from(Transform::from_xyz(0.0, 0.0, 100.0)),
+            Tiles3dCamera,
+        ));
+        let anchor = world
+            .spawn((Transform::IDENTITY, GlobalTransform::IDENTITY))
+            .id();
+        let (hook, _) = bearer("TILE");
+        world.write_message(Tiles3dAttach {
+            anchor,
+            url: format!("{base}/t/tileset.json?sig=S"),
+            request_headers: Some(hook),
+            ..default()
+        });
+        // Start the open, wait for it, and queue its result again, so the
+        // next frame receives it whatever the thread timing.
+        world.run_system_once(apply_attach_detach).unwrap();
+        let opened = world.resource::<Tiles3dChannel>().rx.recv().unwrap();
+        world.resource::<Tiles3dChannel>().tx.send(opened).unwrap();
+        app.update();
+        let requests = [seen.recv().unwrap(), seen.recv().unwrap()];
+        assert_eq!(requests[0].target, "/t/tileset.json?sig=S");
+        assert_eq!(requests[1].target, "/t/c/1.glb?sig=S");
+        for r in &requests {
+            assert_eq!(r.header("authorization"), Some("Bearer TILE"));
+        }
     }
 }
