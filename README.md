@@ -175,6 +175,43 @@ Where skipping levels differs from CesiumJS:
 - **Zooming out loads only the new end of the cut.** The tiles that were
   skipped on the way in stay skipped.
 
+## CesiumJS dynamic screen-space error (opt-in)
+
+`Tiles3dConfig::dynamic_sse: Some(DynamicSse::default())` ports CesiumJS's
+`dynamicScreenSpaceError` with its defaults: `dynamicScreenSpaceErrorDensity`
+0.0002, `dynamicScreenSpaceErrorFactor` 24 and
+`dynamicScreenSpaceErrorHeightFalloff` 0.25. In a view toward the horizon
+from low down, a tile `d` metres away has its screen-space error lowered by
+`factor × (1 − e^−(d·ρ)²)` pixels, so distant tiles refine less. The density
+`ρ` is the configured density, times how level the view is
+(`1 − |view direction · up|`), times how low the camera is in the tileset's
+height range: full strength in the bottom quarter, fading to none at the top.
+A view straight down, or a camera above the range, changes nothing.
+
+The factor is in physical pixels, like the error itself; CesiumJS subtracts
+it before dividing by the pixel ratio. A host that scales the other
+thresholds by the display's scale factor leaves the factor as it is.
+
+Where it differs from CesiumJS:
+
+- **The up direction and the height at the camera.** For a root that is not
+  a region, CesiumJS takes "up" from the root's frame and the height from the
+  camera's position in it. For a root box around the whole Earth, as in
+  Google's Photorealistic 3D Tiles, that frame is the Earth's: "up" is the
+  polar axis and the "height" is the distance along it, so the effect follows
+  latitude and heading rather than altitude. Here a georeferenced tileset
+  measures the ellipsoid's normal at the camera and the camera's own height.
+- **The height range of a georeferenced root without heights.** A region
+  root gives its own heights, as in CesiumJS. For any other georeferenced
+  root the range runs from the ground at the georeference origin up to
+  `DynamicSse::top_height_m`, 850 m by default (the tallest building, 828 m,
+  and a margin), and the camera's height is measured above that ground.
+  CesiumJS's range for such a root is twice the height of its centre above
+  the ellipsoid.
+
+A local-frame tileset measures as CesiumJS does: up is its root frame's Z,
+and the range is the root volume's centre ± its Z half-axis or radius.
+
 ## Cargo features
 
 | Feature | Default | Pulls | For |
@@ -239,6 +276,13 @@ attribution lines whenever tiles are visible, and bring your own API key
     is not displayable.
 - **`drive_tiles3d` reads `Time<Real>` when the app has it**, for the foveated
   hold-back. An app without it works as before, with that hold-back off.
+- **CesiumJS's dynamic screen-space error** (see above): `Tiles3dConfig`
+  gains `dynamic_sse`, off by default. For code that calls
+  `traversal::select` itself, `SelectParams` gains `dynamic_error`
+  ([`DynamicSse::frame_error`] computes it), and `TileTree` gains
+  `root_heights`, the heights of a georeferenced region root; a `TileTree`
+  literal needs it, and `TileTree::build` fills it in. `geodesy` gains
+  `ecef_to_geodetic` and `ellipsoid_normal`.
 
 ### 0.5.x → 0.6.0
 

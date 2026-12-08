@@ -32,6 +32,39 @@ pub fn geodetic_to_ecef(lat: f64, lon: f64, h: f64) -> (f64, f64, f64) {
     (x, y, z)
 }
 
+/// ECEF → WGS84 geodetic, the inverse of [`geodetic_to_ecef`]: `(lat, lon)`
+/// in **degrees** and the ellipsoidal height in **metres**. Bowring's
+/// estimate refined twice, which is exact to well under a millimetre from
+/// below the ground to far above it, poles included. Undefined at the
+/// Earth's centre.
+pub fn ecef_to_geodetic(x: f64, y: f64, z: f64) -> (f64, f64, f64) {
+    let a = WGS84_EQUATORIAL_RADIUS_M;
+    let b = a * (1.0 - WGS84_FLATTENING);
+    let second_ecc_sq = (a * a - b * b) / (b * b);
+    let p = x.hypot(y);
+    let (sin_t, cos_t) = (z * a).atan2(p * b).sin_cos();
+    let mut lat =
+        (z + second_ecc_sq * b * sin_t.powi(3)).atan2(p - WGS84_ECC_SQ * a * cos_t.powi(3));
+    let height = |lat: f64| {
+        let (sin_lat, cos_lat) = lat.sin_cos();
+        p * cos_lat + z * sin_lat - a * (1.0 - WGS84_ECC_SQ * sin_lat * sin_lat).sqrt()
+    };
+    for _ in 0..2 {
+        let sin_lat = lat.sin();
+        let n = a / (1.0 - WGS84_ECC_SQ * sin_lat * sin_lat).sqrt();
+        lat = z.atan2(p * (1.0 - WGS84_ECC_SQ * n / (n + height(lat))));
+    }
+    (lat.to_degrees(), y.atan2(x).to_degrees(), height(lat))
+}
+
+/// The ellipsoid's outward normal (local "up") at `(lat, lon)` degrees, in
+/// ECEF.
+pub fn ellipsoid_normal(lat: f64, lon: f64) -> DVec3 {
+    let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
+    let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
+    DVec3::new(cos_lat * cos_lon, cos_lat * sin_lon, sin_lat)
+}
+
 /// ECEF → Bevy-world rotation for the ENU frame anchored at `(lat, lon)`
 /// degrees: rows are (east, up, −north), i.e. east → +X, up → +Y,
 /// north → −Z (the default camera looking down −Z faces north).
@@ -40,8 +73,7 @@ fn bevy_frame_basis(lat: f64, lon: f64) -> DMat3 {
     let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
     let east = DVec3::new(-sin_lon, cos_lon, 0.0);
     let north = DVec3::new(-sin_lat * cos_lon, -sin_lat * sin_lon, cos_lat);
-    let up = DVec3::new(cos_lat * cos_lon, cos_lat * sin_lon, sin_lat);
-    DMat3::from_cols(east, up, -north).transpose()
+    DMat3::from_cols(east, ellipsoid_normal(lat, lon), -north).transpose()
 }
 
 /// Rigid ECEF → Bevy-world transform for the ENU frame anchored at
@@ -97,5 +129,41 @@ mod tests {
         let (x, y, z) = geodetic_to_ecef(90.0, 0.0, 0.0);
         assert!(x.abs() < 1e-3 && y.abs() < 1e-3, "x = {x}, y = {y}");
         assert!((z - WGS84_POLAR_RADIUS_M).abs() < 1e-3, "z = {z}");
+    }
+
+    #[test]
+    fn ecef_to_geodetic_inverts_geodetic_to_ecef() {
+        for lat in [
+            -90.0, -89.999, -45.0, -0.5, 0.0, 12.5, 44.0584, 89.999, 90.0,
+        ] {
+            for lon in [-179.5, -123.0684, 0.0, 33.3, 180.0] {
+                for h in [-430.0, 0.0, 828.0, 10_000.0, 400_000.0] {
+                    let (x, y, z) = geodetic_to_ecef(lat, lon, h);
+                    let (lat2, lon2, h2) = ecef_to_geodetic(x, y, z);
+                    assert!(
+                        (lat2 - lat).abs() < 1e-9,
+                        "lat {lat} -> {lat2} at {lon}, {h}"
+                    );
+                    assert!((h2 - h).abs() < 1e-4, "h {h} -> {h2} at {lat}, {lon}");
+                    // The longitude is undefined at a pole.
+                    if lat.abs() < 90.0 {
+                        let dlon = (lon2 - lon + 540.0).rem_euclid(360.0) - 180.0;
+                        assert!(dlon.abs() < 1e-9, "lon {lon} -> {lon2} at {lat}, {h}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ellipsoid_normal_is_the_direction_a_height_change_moves() {
+        let (lat, lon) = (44.0584, -123.0684);
+        let (x0, y0, z0) = geodetic_to_ecef(lat, lon, 0.0);
+        let (x1, y1, z1) = geodetic_to_ecef(lat, lon, 1000.0);
+        let moved = (DVec3::new(x1, y1, z1) - DVec3::new(x0, y0, z0)) / 1000.0;
+        assert!(
+            (moved - ellipsoid_normal(lat, lon)).length() < 1e-9,
+            "{moved:?}"
+        );
     }
 }

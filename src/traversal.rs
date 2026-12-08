@@ -38,6 +38,7 @@
 use bevy::math::{DMat4, DVec3, DVec4};
 
 use super::geo;
+use super::geodesy;
 use super::schema::{self, Refine, VolumeKind};
 
 /// Refine when a tile's screen-space error exceeds this many pixels.
@@ -181,6 +182,11 @@ pub struct TileNode {
 #[derive(Debug, Clone, Default)]
 pub struct TileTree {
     pub nodes: Vec<TileNode>,
+    /// The root's lowest and highest heights above the ellipsoid (metres)
+    /// when its bounding volume is a region in a georeferenced tree, which
+    /// the region's ECEF volume does not keep; `None` otherwise. The dynamic
+    /// screen-space error measures the camera's height against them.
+    pub root_heights: Option<(f64, f64)>,
 }
 
 impl TileTree {
@@ -212,6 +218,12 @@ impl TileTree {
             None,
             frame,
         )?;
+        tree.root_heights = match tileset.root.bounding_volume.kind() {
+            Some(VolumeKind::Region([.., min_height, max_height])) if frame == TreeFrame::Ecef => {
+                Some((min_height, max_height))
+            }
+            _ => None,
+        };
         Ok(tree)
     }
 
@@ -445,6 +457,162 @@ impl Default for Foveated {
     }
 }
 
+/// CesiumJS's dynamic screen-space error (`dynamicScreenSpaceError`): in a
+/// view toward the horizon from low down, a tile's error is lowered more the
+/// farther the tile is, by at most [`factor`](Self::factor) pixels, so distant
+/// tiles refine less. A tile `d` metres away loses
+/// `factor × (1 − e^−(d·ρ)²)`, where the density `ρ` is
+/// [`density`](Self::density) scaled each frame by how level the view is and
+/// how low the camera is in the tileset's height range
+/// ([`frame_density`](Self::frame_density)).
+///
+/// One difference from CesiumJS: how level the view is and how high the camera
+/// is are measured against the up direction and the height at the camera
+/// itself. CesiumJS takes both from the root's bounding volume: for a root box
+/// around the whole Earth, as in Google's Photorealistic 3D Tiles, that makes
+/// the polar axis its "up" and the distance along that axis its "height", so
+/// its effect follows latitude and heading rather than the camera's altitude.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicSse {
+    /// CesiumJS `dynamicScreenSpaceErrorDensity`. Default 0.0002.
+    pub density: f64,
+    /// CesiumJS `dynamicScreenSpaceErrorFactor` (px): the most a tile's error
+    /// is lowered. In physical pixels, like the error itself. Default 24.
+    pub factor: f64,
+    /// CesiumJS `dynamicScreenSpaceErrorHeightFalloff`: the share of the
+    /// height range, from its bottom, in which the lowering is at full
+    /// strength. Above it the lowering fades, to none at the top. Default
+    /// 0.25.
+    pub height_falloff: f64,
+    /// The top of the height range, in metres above the ground at the
+    /// georeference origin, for a georeferenced tileset whose root has no
+    /// heights of its own (a box or a sphere, not a region); the range starts
+    /// at that ground. Not a CesiumJS option. Default 850: the tallest
+    /// building, 828 m, and a margin.
+    pub top_height_m: f64,
+}
+
+impl Default for DynamicSse {
+    /// CesiumJS's defaults, and an 850 m height range.
+    fn default() -> Self {
+        Self {
+            density: 2.0e-4,
+            factor: 24.0,
+            height_falloff: 0.25,
+            top_height_m: 850.0,
+        }
+    }
+}
+
+impl DynamicSse {
+    /// This frame's density (CesiumJS's computed density) for a camera
+    /// looking along `forward`, with `up` the up direction at the camera, at
+    /// `height` in a tileset whose heights run from `bottom` to `top`.
+    pub fn frame_density(
+        &self,
+        forward: DVec3,
+        up: DVec3,
+        height: f64,
+        bottom: f64,
+        top: f64,
+    ) -> f64 {
+        let close = bottom + (top - bottom) * self.height_falloff;
+        let span = top - close;
+        let high = if span > 0.0 {
+            ((height - close) / span).clamp(0.0, 1.0)
+        } else if height > close {
+            1.0
+        } else {
+            0.0
+        };
+        let level = 1.0
+            - forward
+                .normalize_or_zero()
+                .dot(up.normalize_or_zero())
+                .abs();
+        self.density * level * (1.0 - high)
+    }
+
+    /// This frame's [`DynamicError`] for `tree`, for a camera at `cam_pos`
+    /// looking along `cam_forward`, both in the tree's frame; `None` for a
+    /// tree without a root. `ground_height_m` is the camera's height above
+    /// the ground at the georeference origin.
+    ///
+    /// - A georeferenced tree whose root is a region: the up direction and
+    ///   the height above the ellipsoid at the camera, against the region's
+    ///   heights, as in CesiumJS.
+    /// - Any other georeferenced tree: the up direction at the camera and
+    ///   `ground_height_m`, against `0..top_height_m`.
+    /// - A local tree: the root frame's Z as up and the camera's Z in that
+    ///   frame, against the root volume's centre ± its Z half-axis or radius,
+    ///   as in CesiumJS.
+    pub fn frame_error(
+        &self,
+        tree: &TileTree,
+        frame: TreeFrame,
+        cam_pos: DVec3,
+        cam_forward: DVec3,
+        ground_height_m: f64,
+    ) -> Option<DynamicError> {
+        let root = tree.nodes.first()?;
+        let density = match frame {
+            TreeFrame::Ecef => {
+                let (lat, lon, height) = geodesy::ecef_to_geodetic(cam_pos.x, cam_pos.y, cam_pos.z);
+                let up = geodesy::ellipsoid_normal(lat, lon);
+                match tree.root_heights {
+                    Some((bottom, top)) => self.frame_density(cam_forward, up, height, bottom, top),
+                    None => {
+                        self.frame_density(cam_forward, up, ground_height_m, 0.0, self.top_height_m)
+                    }
+                }
+            }
+            TreeFrame::Local => {
+                let local_from_tree = root.world_from_tile.inverse();
+                let (centre, half_height) = match root.volume {
+                    WorldVolume::Sphere { center, radius } => (center, radius),
+                    WorldVolume::Obb { center, half_axes } => (center, half_axes[2].length()),
+                };
+                let centre_z = local_from_tree.transform_point3(centre).z;
+                self.frame_density(
+                    local_from_tree.transform_vector3(cam_forward),
+                    DVec3::Z,
+                    local_from_tree.transform_point3(cam_pos).z,
+                    centre_z - half_height,
+                    centre_z + half_height,
+                )
+            }
+        };
+        Some(DynamicError {
+            density,
+            factor_px: self.factor,
+        })
+    }
+}
+
+/// One tileset's dynamic screen-space error for one frame ([`DynamicSse`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DynamicError {
+    /// [`DynamicSse::frame_density`] for this frame.
+    pub density: f64,
+    /// [`DynamicSse::factor`].
+    pub factor_px: f64,
+}
+
+impl DynamicError {
+    /// How much a tile's error of `raw_sse` px is lowered when the tile is
+    /// `dist` metres away: CesiumJS's `fog(dist, density) × factor`. An error
+    /// of 0 is not lowered, so it stays 0 for the rules that read a 0 as "no
+    /// error of its own", and an infinite one (the camera inside the tile)
+    /// stays infinite.
+    pub fn lowering_px(&self, raw_sse: f64, dist: f64) -> f64 {
+        if raw_sse == 0.0 || raw_sse.is_infinite() {
+            return 0.0;
+        }
+        let scaled = dist * self.density;
+        self.factor_px * (1.0 - (-(scaled * scaled)).exp())
+    }
+}
+
 /// Camera-derived parameters for one selection pass.
 #[derive(Debug, Clone, Copy)]
 pub struct SelectParams {
@@ -492,6 +660,9 @@ pub struct SelectParams {
     /// Seconds since the camera last moved; `None` without a clock, which
     /// turns the foveated hold-back off.
     pub since_camera_moved_s: Option<f64>,
+    /// This frame's dynamic screen-space error ([`DynamicSse`]); `None` turns
+    /// it off.
+    pub dynamic_error: Option<DynamicError>,
 }
 
 impl SelectParams {
@@ -937,7 +1108,14 @@ fn visit<F: Fn(usize) -> bool>(
         .volume
         .distance_to(ctx.params.cam_pos)
         .max(ctx.params.cam_height_m);
-    let sse = screen_space_error(node.geometric_error, dist, ctx.params.k_px);
+    let raw_sse = screen_space_error(node.geometric_error, dist, ctx.params.k_px);
+    // CesiumJS's dynamic screen-space error ([`DynamicSse`]), measured from the
+    // distance to the tile's own volume, not floored at the camera's height,
+    // as CesiumJS measures it.
+    let lowering = ctx.params.dynamic_error.map_or(0.0, |dynamic| {
+        dynamic.lowering_px(raw_sse, node.volume.distance_to(ctx.params.cam_pos))
+    });
+    let sse = raw_sse - lowering;
 
     // Distance-relaxed refine threshold: detail falls off with distance so a
     // grazing horizon view doesn't refine the whole visible hemisphere to full
@@ -969,11 +1147,12 @@ fn visit<F: Fn(usize) -> bool>(
     let skip = ctx.params.skip_lod;
 
     // The coarse view (CesiumJS's progressive resolution): the error on a
-    // screen `fraction` as tall is `sse × fraction`, since the error grows
-    // with the viewport height. Tiles the coarse view refines through, and
-    // those where it stops, load first.
+    // screen `fraction` as tall is the raw error × `fraction`, since the error
+    // grows with the viewport height, less the whole dynamic lowering, as in
+    // CesiumJS. Tiles the coarse view refines through, and those where it
+    // stops, load first.
     let fraction = ctx.params.progressive_fraction();
-    let in_coarse_view = fraction.is_some_and(|f| sse * f > threshold);
+    let in_coarse_view = fraction.is_some_and(|f| raw_sse * f - lowering > threshold);
     let coarse_view_leaf = fraction.is_some() && !in_coarse_view && inh.parent_in_coarse_view;
     let progressive = in_coarse_view || coarse_view_leaf;
 
@@ -1217,6 +1396,7 @@ mod tests {
             foveated: None,
             fov_rad: 45f64.to_radians(),
             since_camera_moved_s: None,
+            dynamic_error: None,
         }
     }
 
@@ -2615,5 +2795,279 @@ mod tests {
         };
         let sel = select(&tree, &content, &history, &no_cull, p);
         assert!(sel.loads.iter().all(|r| !r.deferred && !r.off_centre));
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-12
+    }
+
+    #[test]
+    fn dynamic_density_follows_the_view_and_the_camera_height() {
+        let d = DynamicSse::default();
+        let density =
+            |forward: DVec3, height| d.frame_density(forward, DVec3::Z, height, 0.0, 850.0);
+        // A level view low down gets the whole density, a view straight down
+        // none, and a view 45° down the part a level view leaves.
+        assert!(close(density(DVec3::X, 0.0), 2.0e-4));
+        assert!(close(density(DVec3::NEG_Z, 0.0), 0.0));
+        let tilted = density(DVec3::new(1.0, 0.0, -1.0), 0.0);
+        assert!(close(tilted, 2.0e-4 * (1.0 - 0.5f64.sqrt())), "{tilted}");
+        // Full strength up to a quarter of the range, then fading to none at
+        // its top and above.
+        assert!(close(density(DVec3::X, 212.5), 2.0e-4));
+        assert!(close(density(DVec3::X, 531.25), 1.0e-4));
+        assert!(close(density(DVec3::X, 850.0), 0.0));
+        assert!(close(density(DVec3::X, 5000.0), 0.0));
+        // A range without height has no fade: full below it, none above.
+        assert!(close(
+            d.frame_density(DVec3::X, DVec3::Z, -1.0, 10.0, 10.0),
+            2.0e-4
+        ));
+        assert!(close(
+            d.frame_density(DVec3::X, DVec3::Z, 11.0, 10.0, 10.0),
+            0.0
+        ));
+    }
+
+    #[test]
+    fn dynamic_error_lowers_far_tiles_most_and_leaves_no_error_alone() {
+        let e = DynamicError {
+            density: 2.0e-4,
+            factor_px: 24.0,
+        };
+        assert!(close(e.lowering_px(20.0, 0.0), 0.0));
+        // At 1/density metres the lowering is factor × (1 − 1/e).
+        assert!(close(
+            e.lowering_px(20.0, 5000.0),
+            24.0 * (1.0 - (-1.0f64).exp())
+        ));
+        assert!(e.lowering_px(20.0, 1000.0) < e.lowering_px(20.0, 5000.0));
+        let far = e.lowering_px(20.0, 1.0e9);
+        assert!(far <= 24.0 && far > 23.99, "{far}");
+        // An error of 0 stays 0, and an infinite one stays infinite.
+        assert!(close(e.lowering_px(0.0, 5000.0), 0.0));
+        assert!(close(e.lowering_px(f64::INFINITY, 5000.0), 0.0));
+    }
+
+    /// A contentless root over a near tile 100 m from the origin and a far
+    /// one 4 km away, each erring 20 px seen from the origin and each over a
+    /// leaf.
+    fn near_and_far() -> TileTree {
+        let node = |parent, geometric_error, z: f64, radius, uri: &str| TileNode {
+            parent,
+            children: vec![],
+            depth: 0,
+            geometric_error,
+            refine: Refine::Replace,
+            content_uri: Some(uri.to_string()),
+            volume: sphere(DVec3::new(0.0, 0.0, z), radius),
+            world_from_content: DMat4::IDENTITY,
+            world_from_tile: DMat4::IDENTITY,
+        };
+        let twenty_px = |dist: f64| 20.0 * dist / k_1080();
+        let mut tree = TileTree::default();
+        tree.nodes.push(TileNode {
+            content_uri: None,
+            ..node(None, 1.0, -2000.0, 2100.0, "")
+        });
+        tree.nodes
+            .push(node(Some(0), twenty_px(99.0), -100.0, 1.0, "near.glb"));
+        tree.nodes
+            .push(node(Some(0), twenty_px(3999.0), -4000.0, 1.0, "far.glb"));
+        tree.nodes
+            .push(node(Some(1), 0.0, -100.0, 0.5, "near-leaf.glb"));
+        tree.nodes
+            .push(node(Some(2), 0.0, -4000.0, 0.5, "far-leaf.glb"));
+        tree.nodes[0].children = vec![1, 2];
+        tree.nodes[1].children = vec![3];
+        tree.nodes[2].children = vec![4];
+        tree
+    }
+
+    #[test]
+    fn dynamic_error_stops_far_tiles_refining() {
+        let tree = near_and_far();
+        let mut content = all(TileContent::Ready, tree.len());
+        content[0] = TileContent::None;
+        let history = no_history(tree.len());
+        let (far, near_leaf, far_leaf) = (2, 3, 4);
+        let with = |density| SelectParams {
+            dynamic_error: Some(DynamicError {
+                density,
+                factor_px: 24.0,
+            }),
+            ..params(DVec3::ZERO)
+        };
+
+        let sel = select(&tree, &content, &history, &no_cull, params(DVec3::ZERO));
+        assert!(sel.render.contains(&near_leaf) && sel.render.contains(&far_leaf));
+
+        // A level view low down: the far tile's 20 px drop by about 11 px,
+        // below the 16 px threshold, and the near tile's barely move.
+        let sel = select(&tree, &content, &history, &no_cull, with(2.0e-4));
+        assert!(sel.render.contains(&near_leaf) && sel.render.contains(&far));
+        assert!(!sel.render.contains(&far_leaf));
+
+        // A density of 0, as in a view straight down, changes nothing.
+        let sel = select(&tree, &content, &history, &no_cull, with(0.0));
+        assert!(sel.render.contains(&near_leaf) && sel.render.contains(&far_leaf));
+    }
+
+    #[test]
+    fn dynamic_error_lowers_the_coarse_view_after_scaling_it() {
+        let tree = two_frontiers();
+        let content = fresh(&tree);
+        let history = no_history(tree.len());
+        let near = 1;
+        // Lowers the near tile, 990 m away, by 20 px: from ≈100 px to ≈80.
+        let lowered = SelectParams {
+            progressive_resolution_height_fraction: 0.3,
+            dynamic_error: Some(DynamicError {
+                density: 2f64.ln().sqrt() / 990.0,
+                factor_px: 40.0,
+            }),
+            ..params(DVec3::new(0.0, 0.0, 1000.0))
+        };
+        // As in CesiumJS, the coarse view's error is 100 × 0.3 − 20 = 10 px,
+        // below the 16 px threshold, so the near tile is not part of it;
+        // lowering before scaling would give (100 − 20) × 0.3 = 24 px. It still
+        // refines at full size, 80 px being above the threshold.
+        let sel = select(&tree, &content, &history, &no_cull, lowered);
+        assert_eq!(load_of(&sel, near).priority, Priority::Descend);
+    }
+
+    #[test]
+    fn region_root_keeps_its_heights_in_ecef_only() {
+        let region = r#"{
+            "asset": { "version": "1.1" },
+            "geometricError": 1,
+            "root": {
+                "boundingVolume": { "region": [-1.32, 0.69, -1.31, 0.70, -20, 90] },
+                "geometricError": 0
+            }
+        }"#;
+        let ts = schema::parse_tileset(region.as_bytes()).unwrap();
+        let tree = TileTree::build(&ts, DMat4::IDENTITY, TreeFrame::Ecef).unwrap();
+        assert_eq!(tree.root_heights, Some((-20.0, 90.0)));
+
+        let boxed = r#"{
+            "asset": { "version": "1.1" },
+            "geometricError": 1,
+            "root": {
+                "boundingVolume": { "box": [0, 0, 0, 10, 0, 0, 0, 10, 0, 0, 0, 10] },
+                "geometricError": 0
+            }
+        }"#;
+        let ts = schema::parse_tileset(boxed.as_bytes()).unwrap();
+        let tree = TileTree::build(&ts, DMat4::IDENTITY, TreeFrame::Ecef).unwrap();
+        assert_eq!(tree.root_heights, None);
+    }
+
+    /// A root alone, with `world_from_tile` and `volume`.
+    fn root_only(
+        world_from_tile: DMat4,
+        volume: WorldVolume,
+        root_heights: Option<(f64, f64)>,
+    ) -> TileTree {
+        TileTree {
+            nodes: vec![TileNode {
+                parent: None,
+                children: vec![],
+                depth: 0,
+                geometric_error: 1.0,
+                refine: Refine::Replace,
+                content_uri: None,
+                volume,
+                world_from_content: world_from_tile,
+                world_from_tile,
+            }],
+            root_heights,
+        }
+    }
+
+    #[test]
+    fn dynamic_density_in_a_georeferenced_tileset_uses_the_camera_up_and_height() {
+        let d = DynamicSse::default();
+        let (lat, lon) = (44.0584, -123.0684);
+        let at = |h| {
+            let (x, y, z) = geodesy::geodetic_to_ecef(lat, lon, h);
+            DVec3::new(x, y, z)
+        };
+        let up = geodesy::ellipsoid_normal(lat, lon);
+        let level = up.cross(DVec3::Z).normalize();
+        let globe = sphere(DVec3::ZERO, 6_400_000.0);
+        let density = |tree: &TileTree, h, forward, ground| {
+            d.frame_error(tree, TreeFrame::Ecef, at(h), forward, ground)
+                .map(|e| e.density)
+        };
+
+        // A region root: the camera's height above the ellipsoid, against the
+        // region's heights (here full strength to 100 m, none from 400 m).
+        let region = root_only(DMat4::IDENTITY, globe, Some((0.0, 400.0)));
+        assert!(close(density(&region, 50.0, level, 0.0).unwrap(), 2.0e-4));
+        assert!(close(density(&region, 400.0, level, 0.0).unwrap(), 0.0));
+        assert!(close(density(&region, 50.0, -up, 0.0).unwrap(), 0.0));
+
+        // Any other root: the height above the ground at the origin, against
+        // 0..850 m, whatever the height above the ellipsoid.
+        let boxed = root_only(DMat4::IDENTITY, globe, None);
+        assert!(close(
+            density(&boxed, 5000.0, level, 100.0).unwrap(),
+            2.0e-4
+        ));
+        assert!(close(density(&boxed, 0.0, level, 850.0).unwrap(), 0.0));
+        assert!(close(density(&boxed, 0.0, -up, 100.0).unwrap(), 0.0));
+
+        assert_eq!(
+            d.frame_error(&TileTree::default(), TreeFrame::Ecef, at(0.0), level, 0.0),
+            None
+        );
+    }
+
+    #[test]
+    fn dynamic_density_in_a_local_tileset_uses_its_root_frame() {
+        let d = DynamicSse::default();
+        // A Z-up root box 100 m tall around its origin, placed Y-up in the tree.
+        let local_box = WorldVolume::Obb {
+            center: DVec3::ZERO,
+            half_axes: [DVec3::X * 100.0, DVec3::Y * 100.0, DVec3::Z * 50.0],
+        };
+        let tree = root_only(ZUP_TO_BEVY, local_box.transformed(&ZUP_TO_BEVY), None);
+        let density = |local_pos: DVec3, local_forward: DVec3| {
+            d.frame_error(
+                &tree,
+                TreeFrame::Local,
+                ZUP_TO_BEVY.transform_point3(local_pos),
+                ZUP_TO_BEVY.transform_vector3(local_forward),
+                0.0,
+            )
+            .unwrap()
+            .density
+        };
+        // Heights −50..50, full strength to −25 and none from 50.
+        assert!(close(
+            density(DVec3::new(0.0, -200.0, -30.0), DVec3::Y),
+            2.0e-4
+        ));
+        assert!(close(density(DVec3::new(0.0, -200.0, 50.0), DVec3::Y), 0.0));
+        assert!(close(
+            density(DVec3::new(0.0, -200.0, -30.0), DVec3::NEG_Z),
+            0.0
+        ));
+        let sphere_tree = root_only(
+            DMat4::IDENTITY,
+            sphere(DVec3::new(0.0, 0.0, 10.0), 20.0),
+            None,
+        );
+        let in_sphere = d
+            .frame_error(
+                &sphere_tree,
+                TreeFrame::Local,
+                DVec3::new(0.0, 0.0, 30.0),
+                DVec3::X,
+                0.0,
+            )
+            .unwrap();
+        assert!(close(in_sphere.density, 0.0), "the top of the sphere");
     }
 }

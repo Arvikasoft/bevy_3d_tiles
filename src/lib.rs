@@ -89,7 +89,7 @@ pub use api::{
     TileTextureFn, TileTextureHook, Tiles3dCamera, Tiles3dSet,
 };
 pub use pick::{HiddenTileFeatures, TilePickMesh};
-pub use traversal::{Foveated, SkipLod};
+pub use traversal::{DynamicSse, Foveated, SkipLod};
 
 use archive::Archive3tz;
 use content::{DecodedItem, DecodedPrimitive, DecodedTile};
@@ -225,6 +225,12 @@ pub struct Tiles3dConfig {
     /// `TimePlugin`); without it nothing is held back. `None` (the default)
     /// turns it off.
     pub foveated: Option<Foveated>,
+    /// CesiumJS's dynamic screen-space error ([`DynamicSse`]): in a view
+    /// toward the horizon from low down, distant tiles refine less. Its factor
+    /// is in physical pixels, like the error itself, so a host that scales the
+    /// other thresholds by the display's scale factor leaves it as it is.
+    /// `None` (the default) turns it off.
+    pub dynamic_sse: Option<DynamicSse>,
 }
 
 /// SSE-threshold inflation for the memory-pressure valve: 1.0 under budget,
@@ -282,6 +288,7 @@ impl Default for Tiles3dConfig {
             progressive_resolution_height_fraction: 0.0,
             cull_requests_while_moving_multiplier: 0.0,
             foveated: None,
+            dynamic_sse: None,
         }
     }
 }
@@ -2603,6 +2610,15 @@ fn drive_tiles3d(
             foveated: config.foveated,
             fov_rad,
             since_camera_moved_s,
+            dynamic_error: config.dynamic_sse.and_then(|dynamic| {
+                dynamic.frame_error(
+                    &set.tree,
+                    set.tree_frame(),
+                    cam_pos,
+                    cam_forward,
+                    cam_height_m,
+                )
+            }),
         };
 
         // Content readiness as the traversal sees it.
