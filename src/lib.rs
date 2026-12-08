@@ -83,9 +83,10 @@ pub use bevy_3d_tiles_prepare::meshopt;
 #[cfg(feature = "points")]
 pub use api::PointTileMaterial;
 pub use api::{
-    EcefOrigin, TileFeaturePick, TileFeatureResolver, TileGeometry, TileOwner, TilePrepareFn,
-    TilePrepareHook, TilePriorityClass, TileRequestHeaders, TileRequestHeadersFn,
-    TileSseMultiplier, TileTextureFn, TileTextureHook, Tiles3dCamera, Tiles3dSet,
+    EcefOrigin, SkipLevels, TileFeaturePick, TileFeatureResolver, TileGeometry, TileOwner,
+    TilePrepareFn, TilePrepareHook, TilePriorityClass, TileRequestHeaders, TileRequestHeadersFn,
+    TileSseMultiplier, TileTextureFn, TileTextureHook, Tiles3dCamera, Tiles3dLoadPolicy,
+    Tiles3dSet,
 };
 pub use pick::{HiddenTileFeatures, TilePickMesh};
 
@@ -541,6 +542,8 @@ pub struct ActiveTileset {
     copyrights: BTreeSet<String>,
     /// Budget-exhausted warning emitted (log once, not per frame).
     budget_warned: bool,
+    /// The streaming camera's motion in this set's frame (fly-past filter).
+    motion: CameraMotion,
 }
 
 impl ActiveTileset {
@@ -914,6 +917,7 @@ impl Plugin for Tiles3dPlugin {
             .init_resource::<TileFeatureResolver>()
             .init_resource::<TilePrepareHook>()
             .init_resource::<TileTextureHook>()
+            .init_resource::<Tiles3dLoadPolicy>()
             .add_message::<Tiles3dAttach>()
             .add_message::<Tiles3dDetach>()
             .add_systems(Startup, (latch_compressed_formats, init_dev_tileset))
@@ -1305,6 +1309,7 @@ fn receive_tiles3d(
                                 rtc_centers: vec![None; n],
                                 copyrights: BTreeSet::new(),
                                 budget_warned: false,
+                                motion: CameraMotion::default(),
                             });
                         }
                         Err(e) => {
@@ -1575,6 +1580,203 @@ fn refinement_hold(
         }
     }
     (hold, starved)
+}
+
+/// Real time over which the fly-past filter measures camera motion. Long
+/// enough that a camera moved at a lower rate than the frames are drawn (a
+/// fixed-step or network-driven camera) still reads as a steady speed.
+const MOTION_WINDOW: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The streaming camera's motion in one set's frame, for the fly-past filter
+/// ([`Tiles3dLoadPolicy::min_dwell_s`]): the last sample, and the rates
+/// measured between the last two samples (held until the next one).
+#[derive(Default)]
+struct CameraMotion {
+    sample: Option<MotionSample>,
+    /// `(velocity, spin)` per second, in the set frame.
+    rate: Option<(DVec3, DVec3)>,
+}
+
+struct MotionSample {
+    camera: Entity,
+    /// `Time<Real>::elapsed()`: whole nanoseconds, so window edges are exact.
+    at: std::time::Duration,
+    pos: DVec3,
+    forward: DVec3,
+}
+
+impl CameraMotion {
+    /// Feed this frame's camera pose (set frame) at real time `now`, and
+    /// return the rates to judge with, if there are any yet.
+    fn update(
+        &mut self,
+        camera: Entity,
+        now: std::time::Duration,
+        pos: DVec3,
+        forward: DVec3,
+    ) -> Option<(DVec3, DVec3)> {
+        let sample = MotionSample {
+            camera,
+            at: now,
+            pos,
+            forward,
+        };
+        let Some(last) = self.sample.as_ref().filter(|s| s.camera == camera) else {
+            // First sight of this camera: no rate until a window has passed.
+            self.sample = Some(sample);
+            self.rate = None;
+            return None;
+        };
+        match now.checked_sub(last.at) {
+            // Time ran backwards (a replaced clock): start over, quietly.
+            None => {
+                self.sample = Some(sample);
+                self.rate = None;
+            }
+            Some(window) if window >= MOTION_WINDOW => {
+                let dt = window.as_secs_f64();
+                let vel = (pos - last.pos) / dt;
+                // |f₀ × f₁| = sin of the turn, so this is the spin for the
+                // small turns of one window, and exactly zero when the view
+                // does not turn.
+                let spin = last.forward.cross(forward) / dt;
+                self.rate = (vel.is_finite() && spin.is_finite()).then_some((vel, spin));
+                self.sample = Some(sample);
+            }
+            // Inside the window: the last rate holds.
+            Some(_) => {}
+        }
+        self.rate
+    }
+}
+
+/// The tiles of `tree` in root-first order: every parent before its children.
+fn root_first(tree: &TileTree) -> Vec<usize> {
+    let mut order = Vec::with_capacity(tree.len());
+    let mut stack: Vec<usize> = if tree.is_empty() { vec![] } else { vec![0] };
+    while let Some(i) = stack.pop() {
+        order.push(i);
+        stack.extend(tree.nodes[i].children.iter().copied());
+    }
+    order
+}
+
+/// `out[i]`: `flag` holds for `i` or for a tile below it. `order` is
+/// [`root_first`].
+fn in_subtree(tree: &TileTree, order: &[usize], flag: impl Fn(usize) -> bool) -> Vec<bool> {
+    let mut out: Vec<bool> = (0..tree.len()).map(&flag).collect();
+    for &i in order.iter().rev() {
+        if let Some(p) = tree.nodes[i].parent {
+            out[p] |= out[i];
+        }
+    }
+    out
+}
+
+/// `nearest[i]`: the nearest STRICT ancestor of `i` in `rendered`. `order` is
+/// [`root_first`].
+fn nearest_rendered_above(
+    tree: &TileTree,
+    order: &[usize],
+    rendered: &[bool],
+) -> Vec<Option<usize>> {
+    let mut nearest = vec![None; tree.len()];
+    for &i in order {
+        for &c in &tree.nodes[i].children {
+            nearest[c] = if rendered[i] { Some(i) } else { nearest[i] };
+        }
+    }
+    nearest
+}
+
+/// Tiles the halt rule lets go of: with new loads halted, a Ready tile that
+/// waits hidden under a rendered tile for a swap that cannot complete. Not
+/// one with a rendered tile below it (an ancestor of the cut, kept for
+/// zoom-out), and not while any load under the same rendered tile is in
+/// flight (it still lands, and may complete the swap).
+fn halt_let_go(tree: &TileTree, rendered: &[bool], slots: &[TileSlot]) -> Vec<bool> {
+    let order = root_first(tree);
+    let nearest = nearest_rendered_above(tree, &order, rendered);
+    let paints_below = in_subtree(tree, &order, |i| rendered[i]);
+    let flight_below = in_subtree(tree, &order, |i| {
+        matches!(slots[i], TileSlot::InFlight { .. })
+    });
+    (0..tree.len())
+        .map(|i| {
+            matches!(slots[i], TileSlot::Ready { .. })
+                && !paints_below[i]
+                && nearest[i].is_some_and(|a| !flight_below[a])
+        })
+        .collect()
+}
+
+/// Requests the fly-past filter never holds back. "Rendered above" counts
+/// rendered REPLACE tiles only: a rendered ADD tile paints its own content,
+/// not the REPLACE area below it.
+///
+/// * the shallowest request of an area where nothing above it is rendered,
+///   when nothing below it is rendered either (the fill of an area that
+///   paints nothing: a cold start, new ground, a gap next to tiles on screen,
+///   a gap under a rendered ADD tile, a fill the skip rule carried up), or
+///   when it is Urgent (with skip levels, the new cut of a zoom-out over a
+///   spot that paints nothing). Finer requests of that area, Urgent ones
+///   too, are judged;
+/// * under a rendered tile, a sibling of a tile that already waits for the
+///   swap (Ready, visited this pass, not rendered). Requests deeper than the
+///   waiting tile are judged.
+///
+/// Under a rendered tile every other request is judged, Urgent or not. A
+/// tile the camera is inside is never held back anyway: it cannot leave the
+/// screen, so its dwell has no end.
+fn fly_past_exempt(
+    tree: &TileTree,
+    rendered: &[bool],
+    touched: &[bool],
+    slots: &[TileSlot],
+    loads: &[traversal::LoadRequest],
+) -> Vec<bool> {
+    let n = tree.len();
+    let order = root_first(tree);
+    let paints: Vec<bool> = (0..n)
+        .map(|i| rendered[i] && tree.nodes[i].refine == schema::Refine::Replace)
+        .collect();
+    let nearest = nearest_rendered_above(tree, &order, &paints);
+    let paints_below = in_subtree(tree, &order, |i| rendered[i]);
+    let waits = |i: usize| {
+        nearest[i].is_some()
+            && touched[i]
+            && !rendered[i]
+            && matches!(slots[i], TileSlot::Ready { .. })
+    };
+    // `waiting[p]`: children of `p` that wait for the swap.
+    let mut waiting = vec![0usize; n];
+    for i in (0..n).filter(|&i| waits(i)) {
+        if let Some(p) = tree.nodes[i].parent {
+            waiting[p] += 1;
+        }
+    }
+    let (mut requested, mut urgent) = (vec![false; n], vec![false; n]);
+    for req in loads {
+        requested[req.tile] = true;
+        urgent[req.tile] |= req.priority == traversal::Priority::Urgent;
+    }
+    let paints_nothing = |i: usize| nearest[i].is_none() && !paints_below[i];
+    // `claimed[i]`: a tile above `i` in the same empty area is requested.
+    let mut claimed = vec![false; n];
+    for &i in &order {
+        let claims = claimed[i] || (requested[i] && paints_nothing(i));
+        for &c in &tree.nodes[i].children {
+            claimed[c] = claims;
+        }
+    }
+    (0..n)
+        .map(|i| {
+            (nearest[i].is_none() && !claimed[i] && (urgent[i] || !paints_below[i]))
+                || tree.nodes[i]
+                    .parent
+                    .is_some_and(|p| waiting[p] > usize::from(waits(i)))
+        })
+        .collect()
 }
 
 /// `world_from_ecef(origin) × ecef_from_content × T(rtc_center)`, in f64.
@@ -2236,6 +2438,15 @@ fn sort_load_candidates(cands: &mut [LoadCandidate], cursors: &std::collections:
     });
 }
 
+/// `drive_tiles3d`'s tuple of read-only resources (it is at bevy's 16-param
+/// cap with `points`).
+type DriveHooks<'w> = (
+    Res<'w, TilePrepareHook>,
+    Res<'w, TileTextureHook>,
+    Res<'w, Tiles3dLoadPolicy>,
+    Option<Res<'w, Time<Real>>>,
+);
+
 /// Run the selection pass per tileset, apply the render cut as visibility,
 /// schedule loads by priority (recomputed every frame, out-of-cut requests
 /// aborted), and evict stale residents.
@@ -2246,7 +2457,7 @@ fn drive_tiles3d(
     origin: Res<EcefOrigin>,
     mut sets: ResMut<Tiles3dSets>,
     mut credits: ResMut<TilesetCredits>,
-    camera: Query<(&Camera, &GlobalTransform, &Projection, &Frustum), With<Tiles3dCamera>>,
+    camera: Query<(Entity, &Camera, &GlobalTransform, &Projection, &Frustum), With<Tiles3dCamera>>,
     transforms: Query<&GlobalTransform>,
     mut vis_q: Query<&mut Visibility, With<Tiles3dTile>>,
     mut tile_transforms: Query<&mut Transform, With<Tiles3dTile>>,
@@ -2272,11 +2483,22 @@ fn drive_tiles3d(
     mut rr_cursors: Local<std::collections::HashMap<u8, u64>>,
     // Host off-thread prepare hook, and the texture hook a failed decode
     // releases its host tokens through. Cloned out of the Res BEFORE
-    // `fetch::spawn_io` — the task must not capture the Res. One tuple param:
-    // this system is at bevy's 16-param cap with `points`.
-    hooks: (Res<TilePrepareHook>, Res<TileTextureHook>),
+    // `fetch::spawn_io` — the task must not capture the Res. With them the
+    // load policy and the real clock the fly-past filter measures motion by.
+    // One tuple param: this system is at bevy's 16-param cap with `points`.
+    hooks: DriveHooks<'_>,
 ) {
     let (prepare_hook, texture_hook) = (hooks.0.0.clone(), hooks.1.0.clone());
+    let policy = *hooks.2;
+    // A ratio that cannot skip (at most 1, or NaN) runs exactly as off.
+    let skip_levels = policy.skip_levels.filter(|l| l.min_ratio > 1.0);
+    // Fly-past filter: on with a positive, finite dwell and a real clock.
+    let min_dwell_s = policy
+        .min_dwell_s
+        .map(f64::from)
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let clock = hooks.3.as_ref().map(|t| (t.elapsed(), t.delta()));
+    let mut withheld_any = false;
     let Tiles3dSets {
         sets,
         frame,
@@ -2318,7 +2540,7 @@ fn drive_tiles3d(
         }
         return;
     }
-    let Ok((cam, cam_gt, proj, frustum)) = camera.single() else {
+    let Ok((cam_entity, cam, cam_gt, proj, frustum)) = camera.single() else {
         // Rare (no streaming camera yet), so the O(slots) sum is fine here.
         (*resident_cache, *cpu_cache) = ready_bytes(sets);
         return;
@@ -2591,11 +2813,42 @@ fn drive_tiles3d(
             !frustum.intersects_sphere(&sphere, false)
         };
 
-        let sel = traversal::select(tree, &tiles_content, &set.history, &culled, params);
+        let in_flight: Vec<bool> = match skip_levels {
+            Some(_) => set
+                .slots
+                .iter()
+                .map(|s| matches!(s, TileSlot::InFlight { .. }))
+                .collect(),
+            None => Vec::new(),
+        };
+        let skip = skip_levels
+            .as_ref()
+            .map(|levels| traversal::SkipCtx::new(levels, &in_flight));
+        let sel = traversal::select_with(tree, &tiles_content, &set.history, &culled, params, skip);
 
-        // Eviction clock: everything the pass wanted stays fresh.
+        let mut want_visible = vec![false; tree.len()];
+        for &t in &sel.render {
+            want_visible[t] = true;
+        }
+        let fly_rate = match (min_dwell_s, clock) {
+            (Some(_), Some((now, delta))) => set
+                .motion
+                .update(cam_entity, now, cam_pos, cam_forward)
+                // A frame whose real time did not advance judges nothing.
+                .filter(|_| !delta.is_zero()),
+            _ => None,
+        };
+        // Eviction clock: everything the pass wanted stays fresh. With the
+        // skip rule and new loads halted, a tile waiting hidden under a
+        // rendered tile for a swap that cannot complete is let go of: the
+        // tile above keeps painting, and the grace window reclaims the wait.
+        let let_go = if halt_loads && skip_levels.is_some() {
+            halt_let_go(tree, &want_visible, &set.slots)
+        } else {
+            Vec::new()
+        };
         for (i, &touched) in sel.touched.iter().enumerate() {
-            if touched {
+            if touched && !let_go.get(i).copied().unwrap_or(false) {
                 set.last_touched[i] = *frame;
             }
         }
@@ -2621,10 +2874,6 @@ fn drive_tiles3d(
         //   (`covered_by_coarser`) instead of drawing on top of it — and when no
         //   hold is painting it, it shows the frame it is wanted instead of
         //   waiting. One predicate decides both.
-        let mut want_visible = vec![false; tree.len()];
-        for &t in &sel.render {
-            want_visible[t] = true;
-        }
         // An ECEF set has no placement at all until the host publishes an
         // `EcefOrigin` (`tile_spawn_transform` → `None`). Such a set can't
         // respawn, so it must not despawn either — it keeps what it has, and
@@ -2827,6 +3076,12 @@ fn drive_tiles3d(
                 .copied()
                 .unwrap_or_default()
                 .0;
+            // Fly-past filter: what it may hold back this frame.
+            let fly = fly_rate.zip(min_dwell_s).map(|((vel, spin), min_s)| {
+                let exempt =
+                    fly_past_exempt(tree, &want_visible, &sel.touched, &set.slots, &sel.loads);
+                (vel, spin, min_s, exempt)
+            });
             let mut within = 0usize;
             for req in &sel.loads {
                 if !matches!(set.slots[req.tile], TileSlot::NotLoaded) {
@@ -2834,6 +3089,17 @@ fn drive_tiles3d(
                 }
                 if tree.nodes[req.tile].content_uri.is_none() {
                     continue;
+                }
+                if let Some((vel, spin, min_s, exempt)) = &fly
+                    && !exempt[req.tile]
+                {
+                    let (center, radius) = tree.nodes[req.tile].volume.bounding_sphere();
+                    let dwell =
+                        traversal::screen_dwell_s(cam_pos, *vel, *spin, center, radius, fov_y);
+                    if dwell < *min_s {
+                        withheld_any = true;
+                        continue;
+                    }
                 }
                 candidates.push(LoadCandidate {
                     set_idx,
@@ -3006,7 +3272,10 @@ fn drive_tiles3d(
     // still has to be shown) — without this the idle 200 ms tick would crawl
     // through the decode queue (the same lesson as the host asset loader's
     // keep-awake while loading).
-    if any_in_flight || pending_respawns {
+    // A load the fly-past filter held back starts on a later frame, once the
+    // camera slows down: keep that frame coming (the measured rate falls to
+    // zero within one window after the camera stops, so this cannot spin).
+    if any_in_flight || pending_respawns || withheld_any {
         redraw.write(RequestRedraw);
     }
 }
@@ -3641,6 +3910,7 @@ mod tests {
             rtc_centers: vec![None; n],
             copyrights: BTreeSet::new(),
             budget_warned: false,
+            motion: CameraMotion::default(),
         });
         (anchor, camera, handles)
     }
@@ -5425,5 +5695,1188 @@ mod tests {
         for r in &requests {
             assert_eq!(r.header("authorization"), Some("Bearer TILE"));
         }
+    }
+
+    // ── Load policy: skip levels and the fly-past filter ─────────────────────
+
+    use std::time::Duration;
+
+    /// The synthetic tree's root, its four children (each followed by its four
+    /// leaves) — see `synth_tree`.
+    const CHILDREN: [usize; 4] = [1, 6, 11, 16];
+
+    /// A directory that does not exist: a load issued against it fails
+    /// locally, with no network.
+    fn missing_dir() -> std::path::PathBuf {
+        std::env::temp_dir().join("bevy_3d_tiles-test-missing-dir")
+    }
+
+    /// Unload `tiles` of set 0 (slot `NotLoaded`, no cache) and point the set
+    /// at a source that does not exist, so issued loads fail locally (and
+    /// `park_in_flight` drops even that result).
+    fn unload(app: &mut App, tiles: impl IntoIterator<Item = usize>) {
+        let mut sets = app.world_mut().resource_mut::<Tiles3dSets>();
+        let set = &mut sets.sets[0];
+        set.source = TilesetSource::Exploded(ExplodedBase::Dir(missing_dir()));
+        for t in tiles {
+            set.slots[t] = TileSlot::NotLoaded;
+            set.caches[t].clear();
+        }
+    }
+
+    /// Re-key every in-flight slot of set 0 to a generation no fetch task
+    /// holds, so the task's late result matches no slot and is dropped.
+    /// Nothing runs between the end of Drive and the next Receive, so calling
+    /// it right after `app.update()` makes a test independent of thread timing.
+    fn park_in_flight(app: &mut App) {
+        const PARKED: u64 = 1 << 40;
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(PARKED);
+        for slot in &mut app.world_mut().resource_mut::<Tiles3dSets>().sets[0].slots {
+            if let TileSlot::InFlight { generation } = slot
+                && *generation < PARKED
+            {
+                *generation = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn step(app: &mut App) {
+        app.update();
+        park_in_flight(app);
+    }
+
+    fn in_flight(app: &App) -> Vec<usize> {
+        app.world().resource::<Tiles3dSets>().sets[0]
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s, TileSlot::InFlight { .. }))
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn land_all_in_flight(app: &mut App) {
+        for t in in_flight(app) {
+            land_tile(app, t, vec![plain_prim(Default::default())]);
+        }
+    }
+
+    fn redraw_requested(app: &App) -> bool {
+        app.world()
+            .resource::<Messages<RequestRedraw>>()
+            .iter_current_update_messages()
+            .count()
+            > 0
+    }
+
+    fn set_halt(app: &mut App, halt: bool) {
+        app.world_mut()
+            .resource_mut::<Tiles3dConfig>()
+            .halt_new_loads = halt;
+    }
+
+    fn skip_policy(min_ratio: f64, base_factor: f64) -> Tiles3dLoadPolicy {
+        Tiles3dLoadPolicy {
+            skip_levels: Some(SkipLevels {
+                min_ratio,
+                base_factor,
+            }),
+            ..default()
+        }
+    }
+
+    /// With a rule that can never skip (ratio 1), a cold start issues the
+    /// same loads, frame by frame, and shows the same tiles as the default
+    /// policy (both options off).
+    #[test]
+    fn a_never_skipping_rule_issues_the_same_loads_as_the_default() {
+        let run = |policy: Tiles3dLoadPolicy| {
+            let mut app = despawn_test_app(test_config());
+            app.insert_resource(policy);
+            let tree = synth_tree([100.0, 6.0, 0.0]);
+            let n = tree.len();
+            install_set(
+                &mut app,
+                tree,
+                SetFrame::Anchored,
+                Vec3::new(0.0, 0.0, 600.0),
+            );
+            unload(&mut app, 0..n);
+            let mut trace = Vec::new();
+            for _ in 0..6 {
+                step(&mut app);
+                trace.push((in_flight(&app), visible_tiles(&app)));
+                land_all_in_flight(&mut app);
+            }
+            trace
+        };
+        let default = run(Tiles3dLoadPolicy::default());
+        assert!(!default[0].0.is_empty(), "loads were issued");
+        assert_eq!(run(skip_policy(1.0, 64.0)), default);
+        assert_eq!(run(skip_policy(f64::NAN, f64::NAN)), default);
+    }
+
+    /// A level the rule skips is never requested, and the swap from the
+    /// root to the leaves under it is still one rung per frame: root alone,
+    /// then all sixteen leaves, never both and never neither.
+    #[test]
+    fn skipped_level_swaps_one_rung_at_a_time() {
+        let mut app = despawn_test_app(test_config());
+        // Children (ge 6) under the root (ge 100): 100 < 20 × 6, so skipped.
+        app.insert_resource(skip_policy(20.0, 1.0));
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let n = tree.len();
+        let leaves = tiles_at_depth(&tree, 2);
+        install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 600.0),
+        );
+        unload(&mut app, 0..n);
+        step(&mut app);
+        assert!(in_flight(&app).contains(&0), "the root loads first");
+        land_tile(&mut app, 0, vec![plain_prim(Default::default())]);
+        let mut painted = false;
+        let mut swapped = false;
+        for f in 0..60 {
+            step(&mut app);
+            let flying = in_flight(&app);
+            assert!(
+                CHILDREN.iter().all(|c| !flying.contains(c)),
+                "frame {f}: a skipped level was requested ({flying:?})"
+            );
+            let vis = visible_tiles(&app);
+            let root_up = vis.contains(&0);
+            let all_leaves = leaves.iter().all(|l| vis.contains(l));
+            let any_leaf = leaves.iter().any(|l| vis.contains(l));
+            assert!(!(root_up && any_leaf), "frame {f}: overlap {vis:?}");
+            painted |= root_up;
+            if painted {
+                assert!(root_up || all_leaves, "frame {f}: hole {vis:?}");
+            }
+            swapped |= all_leaves;
+            // One leaf lands per frame.
+            if let Some(&t) = flying.iter().find(|t| leaves.contains(t)) {
+                land_tile(&mut app, t, vec![plain_prim(Default::default())]);
+            }
+        }
+        assert!(swapped, "the leaves took over");
+    }
+
+    /// Finer tiles that landed and wait hidden for a swap count
+    /// in the memory ledger. While new loads are halted the swap cannot
+    /// complete, so with the skip rule on the waiting tiles stop refreshing
+    /// their eviction clock and the grace window reclaims them; the tile above
+    /// keeps painting. Without the halt they are kept for the swap.
+    #[test]
+    fn waiting_tiles_count_and_are_let_go_while_loads_are_halted() {
+        let run = |halt: bool| {
+            let mut app = despawn_test_app(Tiles3dConfig {
+                grace_frames: 3,
+                halt_new_loads: halt,
+                ..test_config()
+            });
+            app.insert_resource(skip_policy(20.0, 1.0));
+            let tree = synth_tree([100.0, 6.0, 0.0]);
+            let missing_leaf = tiles_at_depth(&tree, 2)[0];
+            install_set(
+                &mut app,
+                tree,
+                SetFrame::Anchored,
+                Vec3::new(0.0, 0.0, 600.0),
+            );
+            // Root and 15 leaves resident; the skipped children and one leaf not.
+            unload(&mut app, CHILDREN.into_iter().chain([missing_leaf]));
+            step(&mut app);
+            step(&mut app);
+            assert_eq!(visible_tiles(&app), vec![0], "the root paints");
+            assert_eq!(ledger(&app), 16 * TEST_TILE_BYTES, "waiting tiles count");
+            for _ in 0..10 {
+                step(&mut app);
+            }
+            assert_eq!(visible_tiles(&app), vec![0], "still painting, no hole");
+            ledger(&app)
+        };
+        assert_eq!(run(true), TEST_TILE_BYTES, "halted: only the root stays");
+        assert_eq!(
+            run(false),
+            16 * TEST_TILE_BYTES,
+            "loading: the wait is kept"
+        );
+    }
+
+    /// Which clock the dolly test runs on.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Clock {
+        /// `Time<Real>` advanced by this step every frame.
+        Real(Duration),
+        /// `Time<Real>` present but never advancing.
+        Stopped,
+        /// No `Time<Real>` at all.
+        Absent,
+    }
+
+    /// The fly-past scene: the synthetic set with root and children resident
+    /// (the children paint) and the leaves not loaded, and a camera dollying
+    /// toward it at 100 m/s for 0.3 s of real time with new loads halted,
+    /// then one frame with loads allowed. Returns the leaves that went in
+    /// flight in that frame. Off the view axis a leaf crosses the screen
+    /// faster, so at 100 s minimum dwell the inner leaves load and the outer
+    /// ones wait.
+    ///
+    /// `scale` builds the same world geometry two ways: a tree `scale` times
+    /// larger, or the unit tree under an anchor scaled by `scale`
+    /// (`scaled_anchor`). `every_other` moves the camera on every second frame
+    /// only (twice as far); `move_set` moves the set with the camera.
+    struct Dolly {
+        clock: Clock,
+        min_dwell_s: Option<f32>,
+        every_other: bool,
+        move_set: bool,
+        scale: f64,
+        scaled_anchor: bool,
+        /// The last frame (the one with loads allowed) advances no real time.
+        stall_last: bool,
+    }
+
+    impl Default for Dolly {
+        fn default() -> Self {
+            Dolly {
+                clock: Clock::Real(Duration::from_millis(10)),
+                min_dwell_s: Some(100.0),
+                every_other: false,
+                move_set: false,
+                scale: 1.0,
+                scaled_anchor: false,
+                stall_last: false,
+            }
+        }
+    }
+
+    fn scaled_tree(mut tree: TileTree, s: f64) -> TileTree {
+        for node in &mut tree.nodes {
+            node.geometric_error *= s;
+            if let traversal::WorldVolume::Sphere { center, radius } = &mut node.volume {
+                *center *= s;
+                *radius *= s;
+            }
+        }
+        tree
+    }
+
+    fn dolly(o: Dolly) -> Vec<usize> {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            halt_new_loads: true,
+            ..test_config()
+        });
+        app.insert_resource(Tiles3dLoadPolicy {
+            min_dwell_s: o.min_dwell_s,
+            ..default()
+        });
+        if o.clock != Clock::Absent {
+            app.insert_resource(Time::<Real>::default());
+        }
+        let tree_scale = if o.scaled_anchor { 1.0 } else { o.scale };
+        let tree = scaled_tree(synth_tree([100.0, 6.0, 0.0]), tree_scale);
+        let leaves = tiles_at_depth(&tree, 2);
+        let (_, cam, _) = install_set(&mut app, tree, SetFrame::Anchored, Vec3::ZERO);
+        unload(&mut app, leaves.iter().copied());
+        let root = app.world().resource::<Tiles3dSets>().sets[0].root_entity;
+        let anchor_scale = if o.scaled_anchor { o.scale } else { 1.0 };
+        let step_s = match o.clock {
+            Clock::Real(d) => d,
+            _ => Duration::from_millis(10),
+        };
+        let frames = (Duration::from_millis(300).as_nanos() / step_s.as_nanos()) as u32;
+        let speed = 100.0 * o.scale;
+        for f in 0..=frames {
+            let moved_frames = if o.every_other { f - f % 2 } else { f };
+            let travelled = speed * (moved_frames as f64 * step_s.as_secs_f64());
+            // Ends 600 (× scale) out, where the dolly started 30 m further.
+            let z = (o.scale * 630.0 - travelled) as f32;
+            move_camera(&mut app, cam, Vec3::new(0.0, 0.0, z));
+            let set_z = if o.move_set { -(travelled as f32) } else { 0.0 };
+            *app.world_mut().get_mut::<GlobalTransform>(root).unwrap() =
+                GlobalTransform::from(Transform {
+                    translation: Vec3::new(0.0, 0.0, set_z),
+                    scale: Vec3::splat(anchor_scale as f32),
+                    ..default()
+                });
+            if f == frames {
+                set_halt(&mut app, false);
+            }
+            match o.clock {
+                Clock::Real(d) => app
+                    .world_mut()
+                    .resource_mut::<Time<Real>>()
+                    .update_with_duration(if o.stall_last && f == frames {
+                        Duration::ZERO
+                    } else {
+                        d
+                    }),
+                Clock::Stopped => app
+                    .world_mut()
+                    .resource_mut::<Time<Real>>()
+                    .update_with_duration(Duration::ZERO),
+                Clock::Absent => {}
+            }
+            step(&mut app);
+        }
+        in_flight(&app)
+    }
+
+    /// The leaves of the synthetic tree that sit nearest the view axis of the
+    /// dolly (|x| = 22.5), the ones that stay on screen longest.
+    fn inner_leaves() -> Vec<usize> {
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        tiles_at_depth(&tree, 2)
+            .into_iter()
+            .filter(|&l| tree.nodes[l].volume.bounding_sphere().0.x.abs() < 30.0)
+            .collect()
+    }
+
+    /// The camera speed is measured per second of real time over a
+    /// window, so the same motion gives the same decision at 100 and 50
+    /// frames per second, and with a camera that moves only every second
+    /// frame (twice as far). The decision holds back the outer leaves only.
+    #[test]
+    fn fly_past_same_motion_same_decision_at_any_frame_rate() {
+        let base = dolly(Dolly::default());
+        assert_eq!(base, inner_leaves(), "inner leaves load, outer ones wait");
+        let half_rate = dolly(Dolly {
+            clock: Clock::Real(Duration::from_millis(20)),
+            ..Dolly::default()
+        });
+        assert_eq!(half_rate, base);
+        let every_other = dolly(Dolly {
+            every_other: true,
+            ..Dolly::default()
+        });
+        assert_eq!(every_other, base);
+    }
+
+    /// The filter works in the tileset's frame. The same world geometry
+    /// built as a ten times larger tree or as the unit tree under an anchor
+    /// scaled ten times gives the same decision, and a camera that moves with
+    /// the tileset (following it) holds nothing back.
+    #[test]
+    fn fly_past_uses_the_tileset_frame() {
+        let big_tree = dolly(Dolly {
+            scale: 10.0,
+            ..Dolly::default()
+        });
+        let big_anchor = dolly(Dolly {
+            scale: 10.0,
+            scaled_anchor: true,
+            ..Dolly::default()
+        });
+        assert_eq!(big_tree, inner_leaves());
+        assert_eq!(big_anchor, big_tree);
+        let all = tiles_at_depth(&synth_tree([100.0, 6.0, 0.0]), 2);
+        let following = dolly(Dolly {
+            move_set: true,
+            ..Dolly::default()
+        });
+        assert_eq!(following, all);
+    }
+
+    /// No `Time<Real>`, a clock that does not advance, and a minimum
+    /// dwell that is zero, negative or not finite each leave the filter off:
+    /// every leaf loads, as with no filter at all.
+    #[test]
+    fn fly_past_is_off_without_a_clock_or_with_nonsense_values() {
+        let all = tiles_at_depth(&synth_tree([100.0, 6.0, 0.0]), 2);
+        assert_eq!(
+            dolly(Dolly {
+                min_dwell_s: None,
+                ..Dolly::default()
+            }),
+            all
+        );
+        for clock in [Clock::Absent, Clock::Stopped] {
+            assert_eq!(
+                dolly(Dolly {
+                    clock,
+                    ..Dolly::default()
+                }),
+                all
+            );
+        }
+        for v in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(
+                dolly(Dolly {
+                    min_dwell_s: Some(v),
+                    ..Dolly::default()
+                }),
+                all,
+                "min_dwell_s {v}"
+            );
+        }
+    }
+
+    /// A one-frame jump of the camera holds loads back for
+    /// one window at most, and a frame that holds a load back asks for the
+    /// next frame (a reactive host would otherwise sleep with nothing in
+    /// flight).
+    #[test]
+    fn a_camera_jump_holds_loads_back_for_one_window_and_keeps_frames_coming() {
+        let mut app = despawn_test_app(test_config());
+        app.insert_resource(Tiles3dLoadPolicy {
+            min_dwell_s: Some(1000.0),
+            ..default()
+        });
+        app.insert_resource(Time::<Real>::default());
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let leaves = tiles_at_depth(&tree, 2);
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 600.0),
+        );
+        unload(&mut app, leaves.iter().copied());
+        set_halt(&mut app, true);
+        let tick = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_duration(Duration::from_millis(10));
+            step(app);
+        };
+        // A still camera for 0.29 s; motion samples at 0, 0.1 and 0.2 s.
+        for _ in 0..30 {
+            tick(&mut app);
+        }
+        assert!(!redraw_requested(&app), "a settled frame asks for nothing");
+        // At 0.3 s (a sample) the camera jumps 50 m sideways and stays.
+        move_camera(&mut app, cam, Vec3::new(50.0, 0.0, 600.0));
+        set_halt(&mut app, false);
+        for f in 30..40 {
+            tick(&mut app);
+            assert!(in_flight(&app).is_empty(), "frame {f}: held back");
+            assert!(redraw_requested(&app), "frame {f}: next frame asked for");
+        }
+        // At 0.4 s the next sample sees a still camera: everything starts.
+        tick(&mut app);
+        assert_eq!(in_flight(&app), leaves);
+    }
+
+    /// The filter never holds back the fill of an area that paints
+    /// nothing, nor a tile that completes a swap a finer tile already waits
+    /// for, and never aborts a load in flight. A plain refinement waits, also
+    /// one under the fill of an empty area.
+    #[test]
+    fn fly_past_spares_empty_areas_and_waiting_swaps() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            halt_new_loads: true,
+            ..test_config()
+        });
+        app.insert_resource(Tiles3dLoadPolicy {
+            min_dwell_s: Some(1000.0),
+            ..default()
+        });
+        app.insert_resource(Time::<Real>::default());
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 630.0),
+        );
+        // No root. Quadrant 1: leaves not loaded (a plain refinement under a
+        // painting child). Quadrant 6: three leaves loaded, one not (a waiting
+        // swap). Quadrant 11: its child paints until the last frame, when it
+        // is gone too, so the quadrant is a gap that paints nothing next to
+        // children that stay on screen. Quadrant 16: one leaf already in
+        // flight, three not.
+        unload(
+            &mut app,
+            [0, 2, 3, 4, 5, 10, 12, 13, 14, 15, 17, 18, 19, 20],
+        );
+        app.world_mut().resource_mut::<Tiles3dSets>().sets[0].slots[17] = TileSlot::InFlight {
+            generation: 1 << 41,
+        };
+        for f in 0..=30u32 {
+            move_camera(&mut app, cam, Vec3::new(0.0, 0.0, 630.0 - f as f32));
+            if f == 30 {
+                set_halt(&mut app, false);
+                unload(&mut app, [11]);
+            }
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_duration(Duration::from_millis(10));
+            step(&mut app);
+        }
+        assert_eq!(
+            visible_tiles(&app),
+            vec![1, 6, 16],
+            "the other quadrants paint"
+        );
+        // 10 completes a swap, 11 is the Urgent fill of the gap, 17 was in
+        // flight. The root is centred on the dolly's axis, so it never moves
+        // on screen and loads too. The other leaves, 12-15 under the gap's
+        // fill among them, are plain refinements: held back.
+        assert_eq!(in_flight(&app), vec![0, 10, 11, 17]);
+    }
+
+    /// A slow constant orbit with both options on never starves an area,
+    /// although the filter holds loads back on the way. Root and children are
+    /// resident and the leaves are not when loads start (the motion was
+    /// measured while they were halted). At 0.5 rad/s around a 600 m orbit a
+    /// leaf drifts slowly across the view, and a 60 s minimum dwell holds it
+    /// back at most phases of the orbit. Asserted on what is RENDERED, every
+    /// frame: every quadrant shows the root, its child or all four of its
+    /// leaves, and the final cut (the sixteen leaves) comes on screen and
+    /// stays, later than without the filter (so loads were held back).
+    #[test]
+    fn slow_orbit_never_starves_an_area() {
+        let run = |min_dwell_s: Option<f32>| -> u32 {
+            let mut app = despawn_test_app(Tiles3dConfig {
+                halt_new_loads: true,
+                ..test_config()
+            });
+            app.insert_resource(Tiles3dLoadPolicy {
+                skip_levels: Some(SkipLevels::default()),
+                min_dwell_s,
+            });
+            app.insert_resource(Time::<Real>::default());
+            let tree = synth_tree([100.0, 6.0, 0.0]);
+            let leaves = tiles_at_depth(&tree, 2);
+            let kids: Vec<Vec<usize>> = CHILDREN
+                .iter()
+                .map(|&c| tree.nodes[c].children.clone())
+                .collect();
+            let (_, cam, _) = install_set(
+                &mut app,
+                tree,
+                SetFrame::Anchored,
+                Vec3::new(0.0, 0.0, 600.0),
+            );
+            unload(&mut app, leaves.iter().copied());
+            let mut full_at = None;
+            for f in 0..1000u32 {
+                if f == 30 {
+                    set_halt(&mut app, false);
+                }
+                let a = 0.5 * f as f32 * 0.01; // 0.5 rad/s
+                let pos = Vec3::new(600.0 * a.sin(), 0.0, 600.0 * a.cos());
+                *app.world_mut().get_mut::<GlobalTransform>(cam).unwrap() = GlobalTransform::from(
+                    Transform::from_translation(pos).looking_at(Vec3::ZERO, Vec3::Y),
+                );
+                app.world_mut()
+                    .resource_mut::<Time<Real>>()
+                    .update_with_duration(Duration::from_millis(10));
+                step(&mut app);
+                let vis = visible_tiles(&app);
+                for (q, &c) in CHILDREN.iter().enumerate() {
+                    let covered = vis.contains(&0)
+                        || vis.contains(&c)
+                        || kids[q].iter().all(|l| vis.contains(l));
+                    assert!(covered, "frame {f}: quadrant {c} paints nothing ({vis:?})");
+                }
+                if full_at.is_none() && vis == leaves {
+                    full_at = Some(f);
+                }
+                land_all_in_flight(&mut app);
+            }
+            assert_eq!(visible_tiles(&app), leaves, "the final cut is on screen");
+            full_at.expect("the final cut came on screen")
+        };
+        let free = run(None);
+        let filtered = run(Some(60.0));
+        assert!(
+            filtered > free,
+            "the filter held loads back: final cut at frame {filtered} vs {free}"
+        );
+    }
+
+    /// New ground under a fast pan: the area paints nothing, so its Urgent
+    /// fill (the root) starts at once, but the small tiles under it would
+    /// leave the view before they land, so the filter holds them back.
+    /// Without the filter they start in the same frame.
+    #[test]
+    fn fly_past_holds_back_the_fine_tiles_of_new_ground() {
+        let run = |min_dwell_s: Option<f32>| {
+            let mut app = despawn_test_app(Tiles3dConfig {
+                halt_new_loads: true,
+                ..test_config()
+            });
+            app.insert_resource(Tiles3dLoadPolicy {
+                min_dwell_s,
+                ..default()
+            });
+            app.insert_resource(Time::<Real>::default());
+            let tree = synth_tree([100.0, 6.0, 0.0]);
+            let n = tree.len();
+            let (_, cam, _) = install_set(
+                &mut app,
+                tree,
+                SetFrame::Anchored,
+                Vec3::new(-45.0, 0.0, 600.0),
+            );
+            unload(&mut app, 0..n);
+            // 300 m/s sideways, 600 m out: a leaf crosses the view in ~1.6 s.
+            for f in 0..=30u32 {
+                move_camera(&mut app, cam, Vec3::new(-45.0 + 3.0 * f as f32, 0.0, 600.0));
+                if f == 30 {
+                    set_halt(&mut app, false);
+                }
+                app.world_mut()
+                    .resource_mut::<Time<Real>>()
+                    .update_with_duration(Duration::from_millis(10));
+                step(&mut app);
+            }
+            in_flight(&app)
+        };
+        let leaves = tiles_at_depth(&synth_tree([100.0, 6.0, 0.0]), 2);
+        let held = run(Some(5.0));
+        assert!(held.contains(&0), "the fill starts: {held:?}");
+        assert!(
+            held.iter().all(|t| !leaves.contains(t)),
+            "the fine tiles wait: {held:?}"
+        );
+        let free = run(None);
+        assert!(
+            free.iter().any(|t| leaves.contains(t)),
+            "without the filter they start: {free:?}"
+        );
+    }
+
+    /// A gap next to tiles on screen (a leaf that is gone while its siblings
+    /// show, and nothing above that could paint it) has no Urgent tile: the
+    /// gap's own leaf is its fill, and the filter does not hold it back. The
+    /// tile above it, a backstop for an area that still paints, waits.
+    #[test]
+    fn fly_past_spares_a_gap_next_to_tiles_on_screen() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            halt_new_loads: true,
+            ..test_config()
+        });
+        app.insert_resource(Tiles3dLoadPolicy {
+            min_dwell_s: Some(1000.0),
+            ..default()
+        });
+        app.insert_resource(Time::<Real>::default());
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let gap = tree.nodes[1].children[0];
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 630.0),
+        );
+        unload(&mut app, [0, 1]);
+        for f in 0..=30u32 {
+            move_camera(&mut app, cam, Vec3::new(0.0, 0.0, 630.0 - f as f32));
+            if f == 30 {
+                set_halt(&mut app, false);
+                unload(&mut app, [gap]);
+            }
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_duration(Duration::from_millis(10));
+            step(&mut app);
+        }
+        let flying = in_flight(&app);
+        assert!(flying.contains(&gap), "the gap fills: {flying:?}");
+        assert!(!flying.contains(&1), "the backstop waits: {flying:?}");
+    }
+
+    /// Zooming out with skip levels on, a spot below the new cut that paints
+    /// nothing makes the protected tile (the new cut) its Urgent fill, since
+    /// the skipped spot does not load for itself. The fly-past filter spares
+    /// that fill, as it spares the spot's own load without skip levels.
+    #[test]
+    fn fly_past_spares_the_fill_of_a_spot_below_a_zoom_out() {
+        let node = |parent, geometric_error, x| traversal::TileNode {
+            parent,
+            children: vec![],
+            depth: u32::from(parent.is_some()),
+            geometric_error,
+            refine: schema::Refine::Replace,
+            content_uri: Some("t.glb".into()),
+            volume: traversal::WorldVolume::Sphere {
+                center: DVec3::new(x, 0.0, 0.0),
+                radius: if parent.is_some() { 5.0 } else { 10.0 },
+            },
+            world_from_content: DMat4::IDENTITY,
+            world_from_tile: DMat4::IDENTITY,
+        };
+        let mut tree = TileTree::default();
+        tree.nodes.push(node(None, 10.0, 0.0));
+        tree.nodes.push(node(Some(0), 0.0, -5.0));
+        tree.nodes.push(node(Some(0), 5.0, 5.0));
+        tree.nodes[0].children = vec![1, 2];
+        // 2 km out the root (SSE ~6.5 px) is the cut again; it refined last
+        // frame and is not loaded. Tile 1 shows, tile 2 never loaded.
+        let content = [
+            TileContent::Pending,
+            TileContent::Ready,
+            TileContent::Pending,
+        ];
+        let history = History {
+            rendered: vec![false, true, false],
+            refined: vec![true, false, false],
+        };
+        let ready = TileSlot::Ready {
+            entity: None,
+            bytes: TEST_TILE_BYTES,
+            cpu_bytes: TEST_TILE_BYTES,
+        };
+        let slots = [TileSlot::NotLoaded, ready, TileSlot::NotLoaded];
+        let params = SelectParams {
+            cam_pos: DVec3::new(0.0, 0.0, 2000.0),
+            cam_forward: DVec3::NEG_Z,
+            k_px: 1304.0,
+            sse_threshold_px: traversal::DEFAULT_SSE_THRESHOLD_PX,
+            detail_falloff_m: 0.0,
+            cam_height_m: 0.0,
+        };
+        let in_flight = [false; 3];
+        let levels = SkipLevels::default();
+        let judged = |skip| {
+            let sel = traversal::select_with(&tree, &content, &history, &|_| false, params, skip);
+            let mut rendered = vec![false; 3];
+            for &t in &sel.render {
+                rendered[t] = true;
+            }
+            let exempt = fly_past_exempt(&tree, &rendered, &sel.touched, &slots, &sel.loads);
+            sel.loads
+                .iter()
+                .map(|r| (r.tile, r.priority, exempt[r.tile]))
+                .collect::<Vec<_>>()
+        };
+        let off = judged(None);
+        assert!(
+            off.iter().any(|&(t, _, exempt)| t == 2 && exempt),
+            "without skip levels the spot loads, spared: {off:?}"
+        );
+        let on = judged(Some(traversal::SkipCtx::new(&levels, &in_flight)));
+        assert!(
+            on.iter().all(|&(t, _, _)| t == 0),
+            "only the new cut loads: {on:?}"
+        );
+        assert!(
+            on.iter()
+                .any(|&(_, p, exempt)| p == traversal::Priority::Urgent && exempt),
+            "the fill is Urgent and spared: {on:?}"
+        );
+    }
+
+    /// With new loads halted for longer than the grace window while tiles
+    /// wait hidden for a swap, then resumed, a rule that can never skip keeps
+    /// and loads exactly what the default policy does.
+    #[test]
+    fn a_never_skipping_rule_keeps_what_the_default_keeps_while_halted() {
+        let run = |policy: Tiles3dLoadPolicy| {
+            let mut app = despawn_test_app(Tiles3dConfig {
+                grace_frames: 3,
+                halt_new_loads: true,
+                ..test_config()
+            });
+            app.insert_resource(policy);
+            let tree = synth_tree([100.0, 6.0, 0.0]);
+            let missing_leaf = tiles_at_depth(&tree, 2)[0];
+            install_set(
+                &mut app,
+                tree,
+                SetFrame::Anchored,
+                Vec3::new(0.0, 0.0, 600.0),
+            );
+            unload(&mut app, CHILDREN.into_iter().chain([missing_leaf]));
+            let mut trace = Vec::new();
+            for f in 0..10 {
+                if f == 7 {
+                    set_halt(&mut app, false);
+                }
+                step(&mut app);
+                trace.push((in_flight(&app), visible_tiles(&app), ledger(&app)));
+                land_all_in_flight(&mut app);
+            }
+            trace
+        };
+        let default = run(Tiles3dLoadPolicy::default());
+        assert_eq!(default[6].2, 16 * TEST_TILE_BYTES, "the wait is kept");
+        assert_eq!(run(skip_policy(1.0, 64.0)), default);
+        assert_eq!(run(skip_policy(f64::NAN, 64.0)), default);
+    }
+
+    /// While new loads are halted, a load already in flight still lands, so
+    /// the tiles that wait for the swap it completes are kept, and the swap
+    /// shows when it lands.
+    #[test]
+    fn a_swap_with_a_load_in_flight_is_kept_while_loads_are_halted() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            grace_frames: 3,
+            halt_new_loads: true,
+            ..test_config()
+        });
+        app.insert_resource(skip_policy(20.0, 1.0));
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let leaves = tiles_at_depth(&tree, 2);
+        let last = leaves[0];
+        install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 600.0),
+        );
+        unload(&mut app, CHILDREN.into_iter().chain([last]));
+        app.world_mut().resource_mut::<Tiles3dSets>().sets[0].slots[last] = TileSlot::InFlight {
+            generation: 1 << 41,
+        };
+        for _ in 0..10 {
+            step(&mut app);
+        }
+        assert_eq!(visible_tiles(&app), vec![0], "the root paints");
+        assert_eq!(ledger(&app), 16 * TEST_TILE_BYTES, "the wait is kept");
+        land_tile(&mut app, last, vec![plain_prim(Default::default())]);
+        for _ in 0..3 {
+            step(&mut app);
+        }
+        assert_eq!(visible_tiles(&app), leaves, "the swap completes");
+    }
+
+    /// The halt rule lets go only of tiles that wait under a rendered tile.
+    /// It keeps a Ready REPLACE tile between a rendered ADD tile and the
+    /// rendered cut below it (an ancestor of the cut, kept for zoom-out), the
+    /// ancestors of the cut where nothing above renders, and the finer tiles
+    /// of an area that nothing paints.
+    #[test]
+    fn the_halt_rule_keeps_ancestors_of_the_cut_and_tiles_of_an_empty_area() {
+        let app_for = |tree: TileTree| {
+            let mut app = despawn_test_app(Tiles3dConfig {
+                grace_frames: 3,
+                halt_new_loads: true,
+                ..test_config()
+            });
+            app.insert_resource(skip_policy(20.0, 1.0));
+            install_set(
+                &mut app,
+                tree,
+                SetFrame::Anchored,
+                Vec3::new(0.0, 0.0, 600.0),
+            );
+            app
+        };
+        // An ADD root over REPLACE children, everything resident.
+        let mut tree = synth_tree([100.0, 6.0, 0.0]);
+        tree.nodes[0].refine = schema::Refine::Add;
+        let mut app = app_for(tree);
+        for _ in 0..10 {
+            step(&mut app);
+        }
+        assert!(visible_tiles(&app).contains(&0), "the ADD root paints");
+        assert_eq!(ledger(&app), 21 * TEST_TILE_BYTES, "nothing let go");
+
+        // REPLACE with no root, and quadrant 1 a hole: child 1 and one of its
+        // leaves not resident.
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let missing = tree.nodes[1].children[0];
+        let mut app = app_for(tree);
+        unload(&mut app, [0, 1, missing]);
+        for _ in 0..10 {
+            step(&mut app);
+        }
+        assert_eq!(ledger(&app), 18 * TEST_TILE_BYTES, "nothing let go");
+    }
+
+    /// The motion belongs to one camera. When another camera takes over the
+    /// stream, its first window measures no motion yet, so its far pose is
+    /// not a jump and nothing is held back.
+    #[test]
+    fn a_camera_switch_is_not_a_jump() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            halt_new_loads: true,
+            ..test_config()
+        });
+        app.insert_resource(Tiles3dLoadPolicy {
+            min_dwell_s: Some(1000.0),
+            ..default()
+        });
+        app.insert_resource(Time::<Real>::default());
+        let tree = synth_tree([100.0, 6.0, 0.0]);
+        let leaves = tiles_at_depth(&tree, 2);
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(0.0, 0.0, 600.0),
+        );
+        unload(&mut app, leaves.iter().copied());
+        let tick = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_duration(Duration::from_millis(10));
+            step(app);
+        };
+        // A still camera for 0.29 s; motion samples at 0, 0.1 and 0.2 s.
+        for _ in 0..30 {
+            tick(&mut app);
+        }
+        // At 0.3 s (a sample) a second camera 50 m to the side takes over.
+        app.world_mut().entity_mut(cam).remove::<Tiles3dCamera>();
+        app.world_mut().spawn((
+            Camera::default(),
+            Projection::default(),
+            Frustum::default(),
+            GlobalTransform::from(Transform::from_translation(Vec3::new(50.0, 0.0, 600.0))),
+            Tiles3dCamera,
+        ));
+        set_halt(&mut app, false);
+        tick(&mut app);
+        assert_eq!(in_flight(&app), leaves);
+    }
+
+    /// A frame whose real time did not advance judges nothing, even with a
+    /// rate measured before it: every leaf starts.
+    #[test]
+    fn fly_past_is_off_in_a_frame_whose_clock_did_not_advance() {
+        assert_eq!(
+            dolly(Dolly {
+                stall_last: true,
+                ..Dolly::default()
+            }),
+            tiles_at_depth(&synth_tree([100.0, 6.0, 0.0]), 2)
+        );
+    }
+
+    /// A REPLACE quadtree of `levels` levels around the origin: the root has
+    /// radius 100 and geometric error 100, each level halves both, and the
+    /// leaves have geometric error 0. Tiles are numbered root first, level by
+    /// level.
+    fn quad_tree(levels: u32) -> TileTree {
+        let mut tree = TileTree::default();
+        let mut level = vec![(None, DVec3::ZERO)];
+        for depth in 0..levels {
+            let radius = 100.0 / f64::from(1u32 << depth);
+            let geometric_error = if depth + 1 == levels { 0.0 } else { radius };
+            let mut next = Vec::new();
+            for (parent, center) in level {
+                let i = tree.nodes.len();
+                tree.nodes.push(traversal::TileNode {
+                    parent,
+                    children: vec![],
+                    depth,
+                    geometric_error,
+                    refine: schema::Refine::Replace,
+                    content_uri: Some("t.glb".into()),
+                    volume: traversal::WorldVolume::Sphere { center, radius },
+                    world_from_content: DMat4::IDENTITY,
+                    world_from_tile: DMat4::IDENTITY,
+                });
+                if let Some(p) = parent {
+                    tree.nodes[p].children.push(i);
+                }
+                for (x, z) in [(-0.5, -0.5), (0.5, -0.5), (-0.5, 0.5), (0.5, 0.5)] {
+                    next.push((Some(i), center + DVec3::new(x, 0.0, z) * radius));
+                }
+            }
+            level = next;
+        }
+        tree
+    }
+
+    /// A fast pan over a deep tree whose intermediate levels are all missing.
+    /// The traversal asks for every one of them Urgent, but where a tile above
+    /// already paints, or a shallower load is the area's fill, they are
+    /// ordinary fly-past candidates: held back while the camera pans, loaded
+    /// once it stops. With the root painting, nothing starts during the pan;
+    /// from a cold start only the root (the fill) starts.
+    #[test]
+    fn fly_past_holds_back_intermediate_levels_under_a_fill() {
+        let run = |root_painted: bool, min_dwell_s: Option<f32>| {
+            let mut app = despawn_test_app(Tiles3dConfig {
+                halt_new_loads: true,
+                ..test_config()
+            });
+            app.insert_resource(Tiles3dLoadPolicy {
+                min_dwell_s,
+                ..default()
+            });
+            app.insert_resource(Time::<Real>::default());
+            let tree = quad_tree(4);
+            let n = tree.len();
+            let (_, cam, _) = install_set(
+                &mut app,
+                tree,
+                SetFrame::Anchored,
+                Vec3::new(-45.0, 0.0, 600.0),
+            );
+            unload(&mut app, usize::from(root_painted)..n);
+            let tick = |app: &mut App| {
+                app.world_mut()
+                    .resource_mut::<Time<Real>>()
+                    .update_with_duration(Duration::from_millis(10));
+                step(app);
+            };
+            // 300 m/s sideways, 600 m out: a tile crosses the view in ~2 s.
+            for f in 0..=30u32 {
+                move_camera(&mut app, cam, Vec3::new(-45.0 + 3.0 * f as f32, 0.0, 600.0));
+                if f == 30 {
+                    set_halt(&mut app, false);
+                }
+                tick(&mut app);
+            }
+            let during_pan = in_flight(&app);
+            // The camera stops; whatever starts lands at once.
+            let mut started = Vec::new();
+            for _ in 0..100 {
+                tick(&mut app);
+                started.extend(in_flight(&app));
+                land_all_in_flight(&mut app);
+            }
+            (during_pan, started, visible_tiles(&app))
+        };
+        let tree = quad_tree(4);
+        let intermediate: Vec<usize> = [1, 2]
+            .iter()
+            .flat_map(|&d| tiles_at_depth(&tree, d))
+            .collect();
+        let leaves = tiles_at_depth(&tree, 3);
+
+        let (pan, started, vis) = run(true, Some(5.0));
+        assert_eq!(pan, Vec::<usize>::new(), "under the painted root all wait");
+        assert!(
+            intermediate.iter().all(|t| started.contains(t)),
+            "once the camera stops they load: {started:?}"
+        );
+        assert_eq!(vis, leaves, "the final cut is on screen");
+
+        let (pan, _, vis) = run(false, Some(5.0));
+        assert_eq!(pan, vec![0], "from cold only the fill starts");
+        assert_eq!(vis, leaves, "the final cut is on screen");
+
+        let (pan, _, _) = run(true, None);
+        assert!(
+            pan.iter().any(|t| intermediate.contains(t)),
+            "without the filter they start during the pan: {pan:?}"
+        );
+    }
+
+    /// Under a rendered ADD root, a Ready REPLACE tile whose child is on
+    /// screen is an ancestor of the cut, not a tile waiting for a swap, and
+    /// the ADD root paints its own content, not the REPLACE area below it:
+    /// the missing sibling of that child is the fill of a gap next to a tile
+    /// on screen, spared as such. When the REPLACE tile is on screen and the
+    /// child is Ready but hidden (the swap waits for its sibling), the
+    /// sibling's load completes the swap and is spared.
+    #[test]
+    fn an_ancestor_of_the_cut_is_not_a_waiting_swap() {
+        let node = |parent, geometric_error, refine, x, radius| traversal::TileNode {
+            parent,
+            children: vec![],
+            depth: 0,
+            geometric_error,
+            refine,
+            content_uri: Some("t.glb".into()),
+            volume: traversal::WorldVolume::Sphere {
+                center: DVec3::new(x, 0.0, 0.0),
+                radius,
+            },
+            world_from_content: DMat4::IDENTITY,
+            world_from_tile: DMat4::IDENTITY,
+        };
+        let mut tree = TileTree::default();
+        tree.nodes
+            .push(node(None, 100.0, schema::Refine::Add, 0.0, 20.0));
+        tree.nodes
+            .push(node(Some(0), 50.0, schema::Refine::Replace, 0.0, 10.0));
+        tree.nodes
+            .push(node(Some(1), 0.0, schema::Refine::Replace, -5.0, 5.0));
+        tree.nodes
+            .push(node(Some(1), 0.0, schema::Refine::Replace, 5.0, 5.0));
+        tree.nodes[0].children = vec![1];
+        tree.nodes[1].children = vec![2, 3];
+        let content = [
+            TileContent::Ready,
+            TileContent::Ready,
+            TileContent::Ready,
+            TileContent::Pending,
+        ];
+        let ready = TileSlot::Ready {
+            entity: None,
+            bytes: TEST_TILE_BYTES,
+            cpu_bytes: TEST_TILE_BYTES,
+        };
+        let slots = [ready, ready, ready, TileSlot::NotLoaded];
+        let params = SelectParams {
+            cam_pos: DVec3::new(0.0, 0.0, 100.0),
+            cam_forward: DVec3::NEG_Z,
+            k_px: 1304.0,
+            sse_threshold_px: traversal::DEFAULT_SSE_THRESHOLD_PX,
+            detail_falloff_m: 0.0,
+            cam_height_m: 0.0,
+        };
+        let judged = |child_on_screen: bool| {
+            let history = History {
+                rendered: vec![true, !child_on_screen, child_on_screen, false],
+                refined: vec![true, child_on_screen, false, false],
+            };
+            let sel = traversal::select(&tree, &content, &history, &|_| false, params);
+            let mut rendered = vec![false; 4];
+            for &t in &sel.render {
+                rendered[t] = true;
+            }
+            let exempt = fly_past_exempt(&tree, &rendered, &sel.touched, &slots, &sel.loads);
+            let loads: Vec<usize> = sel.loads.iter().map(|r| r.tile).collect();
+            (sel.render, loads, exempt[3])
+        };
+        assert_eq!(judged(true), (vec![0, 2], vec![3], true), "a gap");
+        assert_eq!(judged(false), (vec![0, 1], vec![3], true), "a swap");
+    }
+
+    /// A fast pan over the four-level quadtree with the root on screen and
+    /// one child landed, hidden while it waits for its three siblings. The
+    /// filter spares those siblings (they complete the swap) and holds back
+    /// every finer level, which loads once the camera stops.
+    #[test]
+    fn fly_past_spares_only_the_siblings_of_a_waiting_tile() {
+        let mut app = despawn_test_app(Tiles3dConfig {
+            halt_new_loads: true,
+            ..test_config()
+        });
+        app.insert_resource(Tiles3dLoadPolicy {
+            min_dwell_s: Some(5.0),
+            ..default()
+        });
+        app.insert_resource(Time::<Real>::default());
+        let tree = quad_tree(4);
+        let n = tree.len();
+        let (_, cam, _) = install_set(
+            &mut app,
+            tree,
+            SetFrame::Anchored,
+            Vec3::new(-45.0, 0.0, 600.0),
+        );
+        unload(&mut app, 2..n);
+        let tick = |app: &mut App| {
+            app.world_mut()
+                .resource_mut::<Time<Real>>()
+                .update_with_duration(Duration::from_millis(10));
+            step(app);
+        };
+        // 300 m/s sideways, 600 m out, as in the test above.
+        for f in 0..=30u32 {
+            move_camera(&mut app, cam, Vec3::new(-45.0 + 3.0 * f as f32, 0.0, 600.0));
+            if f == 30 {
+                set_halt(&mut app, false);
+            }
+            tick(&mut app);
+        }
+        assert_eq!(visible_tiles(&app), vec![0], "child 1 waits hidden");
+        assert_eq!(in_flight(&app), vec![2, 3, 4], "only its siblings start");
+        let mut started = Vec::new();
+        for _ in 0..100 {
+            tick(&mut app);
+            started.extend(in_flight(&app));
+            land_all_in_flight(&mut app);
+        }
+        let tree = quad_tree(4);
+        assert!(
+            tiles_at_depth(&tree, 2).iter().all(|t| started.contains(t)),
+            "once the camera stops the finer levels load: {started:?}"
+        );
+        assert_eq!(visible_tiles(&app), tiles_at_depth(&tree, 3));
     }
 }
