@@ -336,8 +336,8 @@ pub struct Tiles3dAttach {
     /// copy, so pick through [`TilePickMesh`] even then.
     pub main_world_meshes: bool,
     /// Extra HTTP request headers for this tileset's requests (for example
-    /// `Authorization`), asked for per request. They go only to the scheme,
-    /// host and port of `url`; the contract is on [`TileRequestHeaders`].
+    /// `Authorization`), asked for per request. The crate sends them only to the
+    /// scheme, host and port of `url`; the contract is on [`TileRequestHeaders`].
     /// Ignored, and never called, when `p3dt` is `Some`. Default `None`.
     pub request_headers: Option<TileRequestHeaders>,
 }

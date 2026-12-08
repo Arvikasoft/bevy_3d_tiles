@@ -205,7 +205,9 @@ What to know:
   sent, and `Referer` is never sent.
 - **Cache.** A tileset with a root query or with headers skips the persistent
   web content cache (a `.3tz` keeps its cache unless it has headers). Log
-  lines, errors and `Debug` output show URLs without their query.
+  lines that name the tileset, errors and `Debug` output show the tileset URL
+  and request URLs without their query. A content URI is logged as the
+  tileset JSON writes it.
 
 ## Load policy (opt-in)
 
@@ -224,6 +226,7 @@ App::new()
     .insert_resource(Tiles3dLoadPolicy {
         skip_levels: Some(SkipLevels::default()),
         min_dwell_s: Some(0.5),
+        ..default()
     })
     .add_plugins(Tiles3dPlugin)
     .run();
@@ -333,26 +336,31 @@ attribution lines whenever tiles are visible, and bring your own API key
 
 | `bevy_3d_tiles` | Bevy |
 |---|---|
-| 0.6 | 0.20 |
+| 0.6 – 0.7 | 0.20 |
 | 0.3 – 0.5 | 0.19 |
 | 0.1 – 0.2 | 0.18 |
 
 ## Upgrading
 
-### Unreleased (on top of 0.6.0)
+### 0.6.0 → 0.7.0
 
 - **`Tiles3dAttach` has a new field, `request_headers`.** A struct literal
   that lists every field stops compiling: add `..default()` (or
   `request_headers: None`). Literals that already end in `..default()` are
   unaffected. New public items: `TileRequestHeaders`, `TileRequestHeadersFn`.
+  `Tiles3dAttach`, `Archive3tz` and `TilesetSource` hold the header function
+  and are no longer `UnwindSafe`/`RefUnwindSafe`; wrap them in
+  `std::panic::AssertUnwindSafe` where that bound is required.
 - An exploded tileset URL with a query or a fragment now loads; before, the
-  query or the fragment broke the entry URLs. A tileset with a query skips the
-  persistent web content cache.
+  query or the fragment broke the entry URLs. An exploded tileset with a query
+  skips the persistent web content cache (a `.3tz` with a query keeps it).
 - On native the crate never sends `Referer`, also on redirects.
-- Log lines, the tileset root entity's `Name`, `FetchError` messages and the
-  `Debug` output of `Tiles3dAttach`, `ByteSource` and `ExplodedBase` show URLs
+- Log lines that name the tileset, the tileset root entity's `Name`,
+  `FetchError` messages and the `Debug` output of `Tiles3dAttach`,
+  `ByteSource` and `ExplodedBase` show the tileset URL and request URLs
   without their query, fragment or userinfo; `ByteSource::Mem` prints its
-  length instead of its bytes.
+  length instead of its bytes. A content URI is still logged as the tileset
+  JSON writes it.
 - An entry URI with `..`, `%2e`, `\` or a control character is no longer
   stored in the web content cache (the cache would have filed it under
   another entry's key). In a `.3tz` the same holds for `#`, `%`, a space and
