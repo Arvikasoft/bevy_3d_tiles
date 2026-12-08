@@ -52,6 +52,9 @@ for bugs and feature requests.
   [`geodesy::world_from_ecef`]) — including **Google Photorealistic 3D
   Tiles** with the full session protocol, attribution aggregation, cache
   bypass, and a client-side daily request cap (see the ToS note below).
+- **Opt-in load policy** — skip intermediate levels on the way to the final
+  cut, and hold back new loads for tiles the camera is flying past (see
+  [Load policy](#load-policy-opt-in)).
 - **Legacy `b3dm` containers** — unwrapped to their embedded glTF with
   feature-table `RTC_CENTER`/`CESIUM_RTC` placement, because the big open
   fleets (swisstopo's swissBUILDINGS3D, Japan's PLATEAU) still serve 1.0
@@ -125,6 +128,7 @@ optional seams wire it into a host app:
 | `TileSseMultiplier` (Component) | per-set refine-threshold dial on the anchor — coarsen ground/background sets without touching the twins |
 | `PointTileMaterial` (Resource, `points`) | own the point material (sizing/shading) |
 | `Tiles3dAttach::request_headers` (field) | send your own HTTP headers (`Authorization`, …) with one tileset's requests |
+| `Tiles3dLoadPolicy` (Resource) | opt in to skipping levels and to the fly-past filter (below) |
 
 All have inert defaults — a standalone viewer can ignore every one of them.
 
@@ -203,6 +207,94 @@ What to know:
   web content cache (a `.3tz` keeps its cache unless it has headers). Log
   lines, errors and `Debug` output show URLs without their query.
 
+## Load policy (opt-in)
+
+`Tiles3dLoadPolicy` decides how the streamer spends its loads, for every
+tileset. It is read every frame, so a host can change it at runtime. Both
+options are off by default, and with both off the load requests and the render
+cut are exactly those of 0.6.0.
+
+```rust,no_run
+use bevy::prelude::*;
+use bevy_3d_tiles::{SkipLevels, Tiles3dLoadPolicy, Tiles3dPlugin};
+
+App::new()
+    .add_plugins(DefaultPlugins)
+    // Before the plugin (it uses `init_resource`), or at any time later.
+    .insert_resource(Tiles3dLoadPolicy {
+        skip_levels: Some(SkipLevels::default()),
+        min_dwell_s: Some(0.5),
+    })
+    .add_plugins(Tiles3dPlugin)
+    .run();
+```
+
+| Option | Default | What it does | Limits |
+|---|---|---|---|
+| `skip_levels: Option<SkipLevels>` | `None`: every level loads | REPLACE refinement loads fewer levels on the way down. An intermediate tile loads only when its geometric error is at most `1 / min_ratio` of the nearest tile above it that is loaded or on its way (`min_ratio`, default 4: two halvings), when it is in the present cut, or when it is in the coarse base (`base_factor`, default 64: from the root down, the first tiles whose screen-space error is within 64 times the refine threshold). With the camera at the leaf of a nine-level halving chain, 5 of the 9 levels load; from another camera position the coarse base can add a level. | An area keeps its coarser tile longer and then swaps straight to the finer cut. The base is one tile per path: levels coarser than it are judged by the ratio too, and with the camera inside the bounding volumes (infinite screen-space error) no base forms, so only the root and the ratio steps load above the cut. `min_ratio` NaN or at most 1 skips nothing and runs exactly as `None`; `base_factor` NaN or below 1 counts as 1. |
+| `min_dwell_s: Option<f32>` | `None`: off | Fly-past filter: no new load starts for a tile that would stay on screen for less than this many seconds at the camera's present motion (its movement and turn, in the tileset's own frame, measured over 0.1 s of `Time<Real>`, so the frame rate does not change the decision). | Off without a `Time<Real>` resource, in a frame whose real time did not advance, and for a zero, negative or non-finite value. The screen model is the tile's bounding sphere crossing the vertical field of view: a gate, not a visibility prediction (a non-uniform anchor scale makes it approximate). A load held back starts once the camera slows down. |
+
+What stays the same with either option on:
+
+- **No holes, one rung at a time.** A skipped tile is never shown, so a swap
+  goes from the coarser tile straight to the finer cut, still atomically. An
+  area that paints nothing still loads its shallowest tile Urgent. A
+  rendered ADD tile paints only its own content, so the REPLACE area below
+  it counts as painting nothing. The fly-past filter never holds back the
+  shallowest load of an area that paints nothing (that Urgent fill, or the
+  load of a gap next to tiles on screen or under a rendered ADD tile; with
+  `skip_levels`, also the new cut of a zoom-out over such an area), nor,
+  under a tile that paints, the load of a sibling of a finer tile that
+  already waits for the swap (Ready and hidden). Every other load is judged,
+  Urgent or not: the finer levels under a fill, and under a tile that
+  already paints every missing level except those siblings, so a fast pan
+  keeps the coarser tile on screen. A tile the camera is inside never
+  leaves the screen, so it is never held back. Loads in flight are never
+  cancelled by either option.
+- **Memory.** Tiles that landed and wait hidden for a swap are resident and
+  count in `resident_content_bytes()` and the memory budget like any other
+  tile. With `skip_levels` on, while new loads are halted (`halt_new_loads`,
+  or the hard stop at 1.5 times the budget), a Ready tile that waits hidden
+  under a rendered tile is let go of after `grace_frames`, unless a tile below
+  it is rendered (it is an ancestor of the cut) or a load under that rendered
+  tile is still in flight (it may complete the swap). The rendered tile keeps
+  painting. Under the hard stop this can repeat: eviction lifts the stop, the
+  swap's tiles load again and may cross the stop again, until the
+  memory-pressure valve has coarsened the cut enough. Skipping also leaves
+  fewer intermediate tiles resident.
+- **Zooming out** loads the new, coarser cut, not the levels skipped on the
+  way in.
+- **ADD refinement, points and splats.** ADD tiles always load (their content
+  is part of the final picture). Selection does not look at the content kind,
+  so REPLACE point or splat sets skip like meshes.
+- **External tilesets.** Content-free tiles (grouping nodes, consumed graft
+  points) pass the rule through, so nested tilesets skip at the same ratio
+  across their roots. Skipping saves content loads only: a graft point is in
+  the cut until its `tileset.json` arrives, so each nested `tileset.json` is
+  still fetched in turn.
+- **One camera.** Selection follows the single `Tiles3dCamera`, and so do both
+  options.
+
+The coarse base follows the effective refine threshold, so memory pressure and
+a `TileSseMultiplier` coarsen it with the cut. With the same static camera and
+no memory pressure, the cut every load converges to is the same with and
+without `skip_levels` (memory pressure depends on resident bytes, which the
+option changes). A swap shows once all its finer tiles are resident and
+respawned, so a low `max_respawns_per_frame` spreads a large swap over a few
+frames.
+
+**Load order.** The order already prefers the view centre: within one priority
+tier (Urgent, Descend, Normal, Preload) requests are sorted by
+`distance × (2 − cos θ)`, θ being the angle between the view axis and the
+direction to the tile's bounding-sphere centre (no angle penalty while the
+camera is inside that sphere). The tier wins over the angle: an off-axis
+Urgent load starts before an on-axis Normal one. Across tilesets the shared
+pool goes by each set's own ranking (starving sets first, then priority class,
+then round robin), not by the distance key. There is no separate "centre
+first, hold back the edges" pass and no "low resolution first" pass; the
+coarse base of `skip_levels` and the Urgent fill of empty areas are the
+nearest thing to the latter.
+
 ## Cargo features
 
 | Feature | Default | Pulls | For |
@@ -269,6 +361,15 @@ attribution lines whenever tiles are visible, and bring your own API key
 - The `Debug` output of `P3dtParams` no longer shows the API key.
 - On the web a failed fetch's error names the JS error type and the URL
   without its query, instead of the browser's message.
+- **New, opt-in: `Tiles3dLoadPolicy`** (a resource the plugin registers) with
+  `skip_levels: Option<SkipLevels>` and `min_dwell_s: Option<f32>`, and
+  `SkipLevels { min_ratio, base_factor }`; both re-exported at the crate root.
+  See [Load policy](#load-policy-opt-in). Build them with `..default()`, so a
+  field added later does not break your literal.
+- **The load policy breaks nothing.** It changes no existing type, field,
+  variant, function signature or default, and with the default policy the load requests and the
+  render cut are those of 0.6.0 (a test pins them over 500 generated trees).
+  The crate now reads `Time<Real>` when it exists; nothing requires it.
 
 ### 0.5.x → 0.6.0
 

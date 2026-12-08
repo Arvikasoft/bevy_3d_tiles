@@ -437,6 +437,74 @@ impl Default for TileSseMultiplier {
 #[derive(Component, Default, Clone, Copy, Debug)]
 pub struct Tiles3dCamera;
 
+/// How the streamer spends its loads, for every tileset. Both options are off
+/// by default, and with both off the load requests and the render cut are the
+/// same as without this resource.
+///
+/// Read every frame, so a host can change it at runtime. Insert it before
+/// `add_plugins(Tiles3dPlugin)` to start with it (the plugin uses
+/// `init_resource`), and build it with `..default()` so a field added later
+/// does not break the literal.
+#[derive(Resource, Default, Clone, Copy, Debug, PartialEq)]
+pub struct Tiles3dLoadPolicy {
+    /// Load fewer levels on the way to the final cut. `None` (the default) =
+    /// every level loads. See [`SkipLevels`].
+    pub skip_levels: Option<SkipLevels>,
+    /// Fly-past filter: no new load starts for a tile that would stay on
+    /// screen for less than this many seconds at the camera's present motion.
+    /// `None` (the default), zero, negative and non-finite values = off.
+    ///
+    /// The motion is the camera's in the tileset's own frame (so a camera that
+    /// follows a moving tileset is still), measured over at least 0.1 s of
+    /// real time (`Time<Real>`), so the decision does not depend on the frame
+    /// rate. Without a `Time<Real>` resource, or in a frame whose real time
+    /// did not advance, the filter does nothing. It never holds back the
+    /// shallowest load of an area that paints nothing (with `skip_levels`,
+    /// also the new cut of a zoom-out over such an area; a rendered ADD tile
+    /// paints only its own content, not the REPLACE area below it), nor,
+    /// under a tile that paints, the load of a sibling of a finer tile that
+    /// is already waiting for the swap, and loads in flight go on. Every
+    /// other load is judged, Urgent or not: the finer levels under that
+    /// fill, and under a tile that already paints every missing level except
+    /// those siblings. A tile the camera is inside never leaves the screen,
+    /// so it is never held back.
+    pub min_dwell_s: Option<f32>,
+}
+
+/// Parameters of [`Tiles3dLoadPolicy::skip_levels`] (REPLACE refinement).
+///
+/// Without it, every level between the root and the final cut loads on the
+/// way down. With it, an intermediate tile loads only when its geometric
+/// error is at most `1 / min_ratio` of the nearest tile above it that is
+/// loaded or on its way, or when it belongs to the coarse base, or to the
+/// present cut. ADD tiles, loads in flight and the shallowest content tile of
+/// every path always load, and an area that paints nothing still loads its
+/// shallowest tile first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SkipLevels {
+    /// How much finer (in geometric error) an intermediate tile must be than
+    /// the nearest loaded or requested tile above it before it loads. Default
+    /// 4.0 (two halvings). At or below 1.0, or NaN, nothing is skipped and
+    /// the streamer runs exactly as with `skip_levels: None`.
+    pub min_ratio: f64,
+    /// The coarse base: from the root down, the first content tile on each
+    /// path whose screen-space error is within `base_factor` times its refine
+    /// threshold loads as it would without skipping, so a coarse picture comes
+    /// early. Relative to the threshold, so memory pressure and
+    /// `TileSseMultiplier` move it with the cut. Default 64.0. Below 1.0, or
+    /// NaN, counts as 1.0 (the base is the cut itself).
+    pub base_factor: f64,
+}
+
+impl Default for SkipLevels {
+    fn default() -> Self {
+        Self {
+            min_ratio: 4.0,
+            base_factor: 64.0,
+        }
+    }
+}
+
 /// Shared material handle for `POINTS`-mode tile content (`points` feature).
 ///
 /// The crate spawns every point-cloud tile entity with this material so the
