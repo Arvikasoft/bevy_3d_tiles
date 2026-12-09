@@ -258,13 +258,15 @@ What stays the same with either option on:
   count in `resident_content_bytes()` and the memory budget like any other
   tile. With `skip_levels` on, while new loads are halted (`halt_new_loads`,
   or the hard stop at 1.5 times the budget), a Ready tile that waits hidden
-  under a rendered tile is let go of after `grace_frames`, unless a tile below
-  it is rendered (it is an ancestor of the cut) or a load under that rendered
-  tile is still in flight (it may complete the swap). The rendered tile keeps
-  painting. Under the hard stop this can repeat: eviction lifts the stop, the
-  swap's tiles load again and may cross the stop again, until the
-  memory-pressure valve has coarsened the cut enough. Skipping also leaves
-  fewer intermediate tiles resident.
+  under a rendered REPLACE tile is let go of after `grace_frames`, unless a
+  tile below it is rendered (it is an ancestor of the cut) or a load under
+  that rendered tile is still in flight (it may complete the swap). The
+  rendered tile keeps painting. A rendered ADD tile does not paint the area
+  below it, so a tile whose nearest rendered tile above is an ADD tile is
+  kept. Under the hard stop this
+  can repeat: eviction lifts the stop, the swap's tiles load again and may
+  cross the stop again, until the memory-pressure valve has coarsened the cut
+  enough. Skipping also leaves fewer intermediate tiles resident.
 - **Zooming out** loads the new, coarser cut, not the levels skipped on the
   way in.
 - **ADD refinement, points and splats.** ADD tiles always load (their content

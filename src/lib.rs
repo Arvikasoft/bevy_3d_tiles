@@ -1673,30 +1673,33 @@ fn in_subtree(tree: &TileTree, order: &[usize], flag: impl Fn(usize) -> bool) ->
     out
 }
 
-/// `nearest[i]`: the nearest STRICT ancestor of `i` in `rendered`. `order` is
-/// [`root_first`].
-fn nearest_rendered_above(
+/// `nearest[i]`: the nearest STRICT ancestor of `i` that paints its area: a
+/// rendered REPLACE tile. A rendered ADD tile paints its own content, not the
+/// REPLACE area below it. `order` is [`root_first`].
+fn nearest_painting_above(
     tree: &TileTree,
     order: &[usize],
     rendered: &[bool],
 ) -> Vec<Option<usize>> {
     let mut nearest = vec![None; tree.len()];
     for &i in order {
+        let paints = rendered[i] && tree.nodes[i].refine == schema::Refine::Replace;
         for &c in &tree.nodes[i].children {
-            nearest[c] = if rendered[i] { Some(i) } else { nearest[i] };
+            nearest[c] = if paints { Some(i) } else { nearest[i] };
         }
     }
     nearest
 }
 
 /// Tiles the halt rule lets go of: with new loads halted, a Ready tile that
-/// waits hidden under a rendered tile for a swap that cannot complete. Not
-/// one with a rendered tile below it (an ancestor of the cut, kept for
-/// zoom-out), and not while any load under the same rendered tile is in
-/// flight (it still lands, and may complete the swap).
+/// waits hidden under a rendered REPLACE tile (which paints its area) for a
+/// swap that cannot complete. Not one with a rendered tile below it (an
+/// ancestor of the cut, kept for zoom-out), and not while any load under the
+/// same rendered tile is in flight (it still lands, and may complete the
+/// swap).
 fn halt_let_go(tree: &TileTree, rendered: &[bool], slots: &[TileSlot]) -> Vec<bool> {
     let order = root_first(tree);
-    let nearest = nearest_rendered_above(tree, &order, rendered);
+    let nearest = nearest_painting_above(tree, &order, rendered);
     let paints_below = in_subtree(tree, &order, |i| rendered[i]);
     let flight_below = in_subtree(tree, &order, |i| {
         matches!(slots[i], TileSlot::InFlight { .. })
@@ -1737,10 +1740,7 @@ fn fly_past_exempt(
 ) -> Vec<bool> {
     let n = tree.len();
     let order = root_first(tree);
-    let paints: Vec<bool> = (0..n)
-        .map(|i| rendered[i] && tree.nodes[i].refine == schema::Refine::Replace)
-        .collect();
-    let nearest = nearest_rendered_above(tree, &order, &paints);
+    let nearest = nearest_painting_above(tree, &order, rendered);
     let paints_below = in_subtree(tree, &order, |i| rendered[i]);
     let waits = |i: usize| {
         nearest[i].is_some()
@@ -2840,8 +2840,8 @@ fn drive_tiles3d(
         };
         // Eviction clock: everything the pass wanted stays fresh. With the
         // skip rule and new loads halted, a tile waiting hidden under a
-        // rendered tile for a swap that cannot complete is let go of: the
-        // tile above keeps painting, and the grace window reclaims the wait.
+        // rendered REPLACE tile for a swap that cannot complete is let go of:
+        // the tile above keeps painting, and the grace window reclaims the wait.
         let let_go = if halt_loads && skip_levels.is_some() {
             halt_let_go(tree, &want_visible, &set.slots)
         } else {
@@ -6537,7 +6537,8 @@ mod tests {
         assert_eq!(visible_tiles(&app), leaves, "the swap completes");
     }
 
-    /// The halt rule lets go only of tiles that wait under a rendered tile.
+    /// The halt rule lets go only of tiles that wait under a rendered REPLACE
+    /// tile.
     /// It keeps a Ready REPLACE tile between a rendered ADD tile and the
     /// rendered cut below it (an ancestor of the cut, kept for zoom-out), the
     /// ancestors of the cut where nothing above renders, and the finer tiles
@@ -6579,6 +6580,97 @@ mod tests {
             step(&mut app);
         }
         assert_eq!(ledger(&app), 18 * TEST_TILE_BYTES, "nothing let go");
+    }
+
+    /// A rendered ADD tile paints its own content, not the REPLACE area below
+    /// it. Under an ADD root, a REPLACE child that does not paint (content
+    /// free, or not loaded) with one leaf missing hides its three Ready
+    /// leaves, and nothing paints their area. The halt rule keeps them, as it
+    /// does where nothing above renders, so after the halt only what was
+    /// missing loads, and the leaves show when it lands.
+    #[test]
+    fn the_halt_rule_keeps_waiting_tiles_under_a_rendered_add_tile() {
+        let run = |content_free: bool| {
+            let mut app = despawn_test_app(Tiles3dConfig {
+                grace_frames: 3,
+                halt_new_loads: true,
+                ..test_config()
+            });
+            app.insert_resource(skip_policy(20.0, 1.0));
+            let mut tree = synth_tree([100.0, 6.0, 0.0]);
+            tree.nodes[0].refine = schema::Refine::Add;
+            if content_free {
+                tree.nodes[1].content_uri = None;
+            }
+            let leaves = tree.nodes[1].children.clone();
+            install_set(
+                &mut app,
+                tree,
+                SetFrame::Anchored,
+                Vec3::new(0.0, 0.0, 600.0),
+            );
+            unload(&mut app, [1, leaves[0]]);
+            for _ in 0..10 {
+                step(&mut app);
+            }
+            let vis = visible_tiles(&app);
+            assert!(vis.contains(&0), "the ADD root paints");
+            assert!(!leaves.iter().any(|l| vis.contains(l)), "the leaves wait");
+            let halted = ledger(&app);
+            set_halt(&mut app, false);
+            let mut requested = Vec::new();
+            for _ in 0..6 {
+                step(&mut app);
+                requested.extend(in_flight(&app));
+                land_all_in_flight(&mut app);
+            }
+            requested.sort_unstable();
+            requested.dedup();
+            let vis = visible_tiles(&app);
+            assert!(leaves.iter().all(|l| vis.contains(l)), "the leaves show");
+            (halted, requested)
+        };
+        // Resident while halted: all but the child and the missing leaf.
+        let kept = 19 * TEST_TILE_BYTES;
+        let missing = synth_tree([100.0, 6.0, 0.0]).nodes[1].children[0];
+        assert_eq!(run(true), (kept, vec![missing]), "content-free child");
+        assert_eq!(run(false), (kept, vec![1, missing]), "child not loaded");
+    }
+
+    /// The halt rule lets go of a hidden tile only under a tile that paints
+    /// its area: a rendered REPLACE tile, not a rendered ADD tile.
+    #[test]
+    fn the_halt_rule_lets_go_only_under_a_rendered_replace_tile() {
+        let mut tree = synth_tree([100.0, 6.0, 0.0]);
+        let n = tree.len();
+        let slots = vec![
+            TileSlot::Ready {
+                entity: None,
+                bytes: TEST_TILE_BYTES,
+                cpu_bytes: TEST_TILE_BYTES,
+            };
+            n
+        ];
+        let let_go = |tree: &TileTree, rendered: &[usize]| {
+            let mut r = vec![false; n];
+            for &t in rendered {
+                r[t] = true;
+            }
+            let go = halt_let_go(tree, &r, &slots);
+            (0..n).filter(|&i| go[i]).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            let_go(&tree, &[0]),
+            (1..n).collect::<Vec<_>>(),
+            "REPLACE root"
+        );
+        tree.nodes[0].refine = schema::Refine::Add;
+        assert_eq!(let_go(&tree, &[0]), Vec::<usize>::new(), "ADD root");
+        assert_eq!(
+            let_go(&tree, &[0, 1]),
+            tree.nodes[1].children,
+            "REPLACE child under the ADD root"
+        );
     }
 
     /// The motion belongs to one camera. When another camera takes over the
