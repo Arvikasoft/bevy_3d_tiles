@@ -24,6 +24,10 @@ use serde::Deserialize;
 pub struct Tileset {
     pub asset: Asset,
     /// Error (metres) when the whole tileset is not rendered at all.
+    /// Required by the spec, but some exporters omit it on external
+    /// (sub-index) tilesets, which CesiumJS still draws: `parse_tileset`
+    /// then takes the root tile's value.
+    #[serde(default = "missing_error")]
     pub geometric_error: f64,
     pub root: Tile,
 }
@@ -108,7 +112,16 @@ impl BoundingVolume {
 
 /// Parse a `tileset.json` byte buffer.
 pub fn parse_tileset(bytes: &[u8]) -> Result<Tileset, serde_json::Error> {
-    serde_json::from_slice(bytes)
+    let mut ts: Tileset = serde_json::from_slice(bytes)?;
+    if ts.geometric_error.is_nan() {
+        ts.geometric_error = ts.root.geometric_error;
+    }
+    Ok(ts)
+}
+
+/// Sentinel for an absent top-level `geometricError` (JSON cannot hold NaN).
+fn missing_error() -> f64 {
+    f64::NAN
 }
 
 #[cfg(test)]
@@ -143,6 +156,22 @@ mod tests {
             ]
         }
     }"#;
+
+    #[test]
+    fn missing_top_level_error_falls_back_to_root() {
+        let ts = parse_tileset(
+            br#"{
+                "asset": { "version": "1.0" },
+                "root": {
+                    "boundingVolume": { "sphere": [0, 0, 0, 30] },
+                    "geometricError": 12.5,
+                    "content": { "uri": "a.b3dm" }
+                }
+            }"#,
+        )
+        .expect("sub-index without geometricError parses");
+        assert_eq!(ts.geometric_error, 12.5);
+    }
 
     #[test]
     fn parses_full_shape() {
