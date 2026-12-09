@@ -344,6 +344,19 @@ attribution lines whenever tiles are visible, and bring your own API key
 
 ## Upgrading
 
+### 0.7.0 → 0.7.1
+
+No API change. Two fixes:
+
+- A tileset JSON with no top-level `geometricError` now loads. The
+  specification requires the field, but some exporters omit it on external
+  tilesets. The parse then failed, and nothing below that tileset drew.
+  The root tile's value is used.
+- With `skip_levels` on, while new loads are halted, the Ready tiles that
+  wait under a rendered ADD tile are kept. They were evicted after
+  `grace_frames` and loaded again when loads resumed. See
+  [Load policy](#load-policy-opt-in).
+
 ### 0.6.0 → 0.7.0
 
 - **`Tiles3dAttach` has a new field, `request_headers`.** A struct literal
