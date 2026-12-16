@@ -119,6 +119,19 @@ pub struct ExtractedTexture {
     pub wrap_t: TextureWrap,
 }
 
+/// glTF 2.0 `material.alphaMode` + `material.alphaCutoff`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum TileAlphaMode {
+    /// Alpha is ignored; rendered output is fully opaque (glTF default).
+    #[default]
+    Opaque,
+    /// Rendered output is either fully opaque or fully transparent depending on
+    /// `alpha >= cutoff` (glTF default cutoff `0.5`).
+    Mask(f32),
+    /// Alpha value is used to composite the source and destination areas.
+    Blend,
+}
+
 /// Material inputs of one glTF material, in exactly the set the consumer's
 /// inline decode reads (`decode_material`): factors, flags and the base-colour
 /// texture.
@@ -135,6 +148,8 @@ pub struct ExtractedMaterial {
     pub double_sided: bool,
     /// `KHR_materials_unlit` present on this material.
     pub unlit: bool,
+    /// glTF `alphaMode` / `alphaCutoff`.
+    pub alpha_mode: TileAlphaMode,
     /// Index into [`ExtractedMeshes::textures`]; `None` = untextured.
     pub base_color_texture: Option<u32>,
 }
@@ -147,6 +162,7 @@ impl Default for ExtractedMaterial {
             roughness: 1.0,
             double_sided: false,
             unlit: false,
+            alpha_mode: TileAlphaMode::Opaque,
             base_color_texture: None,
         }
     }
@@ -514,6 +530,20 @@ fn extract_materials(
             .ok_or(Decline("material: metallicFactor is not a number"))?;
         mat.roughness = opt_f32(&pbr["roughnessFactor"], mat.roughness)
             .ok_or(Decline("material: roughnessFactor is not a number"))?;
+        mat.alpha_mode = if m["alphaMode"].is_null() {
+            TileAlphaMode::Opaque
+        } else {
+            match m["alphaMode"].as_str() {
+                Some("OPAQUE") => TileAlphaMode::Opaque,
+                Some("MASK") => {
+                    let cutoff = opt_f32(&m["alphaCutoff"], 0.5)
+                        .ok_or(Decline("material: alphaCutoff is not a number"))?;
+                    TileAlphaMode::Mask(cutoff)
+                }
+                Some("BLEND") => TileAlphaMode::Blend,
+                _ => return Err(Decline("material: invalid alphaMode")),
+            }
+        };
         if let Some(tex) = pbr["baseColorTexture"]["index"].as_u64() {
             let ix = match seen.get(&tex) {
                 Some(&ix) => ix,
@@ -1300,5 +1330,25 @@ mod tests {
         assert_eq!(mats[1].base_color, [0.5, 0.25, 0.0, 1.0]);
         assert!(mats[1].double_sided && mats[1].unlit);
         assert_eq!((mats[1].metallic, mats[1].roughness), (0.0, 1.0));
+        assert_eq!(mats[0].alpha_mode, TileAlphaMode::Opaque);
+        assert_eq!(mats[1].alpha_mode, TileAlphaMode::Opaque);
+    }
+
+    #[test]
+    fn extract_materials_reads_alpha_mode_and_cutoff() {
+        let json = serde_json::json!({
+            "materials": [
+                { "alphaMode": "OPAQUE" },
+                { "alphaMode": "MASK" },
+                { "alphaMode": "MASK", "alphaCutoff": 0.25 },
+                { "alphaMode": "BLEND", "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.8, 0.8, 0.0] } }
+            ]
+        });
+        let (mats, _) = extract_materials(&json, None).expect("materials");
+        assert_eq!(mats[0].alpha_mode, TileAlphaMode::Opaque);
+        assert_eq!(mats[1].alpha_mode, TileAlphaMode::Mask(0.5));
+        assert_eq!(mats[2].alpha_mode, TileAlphaMode::Mask(0.25));
+        assert_eq!(mats[3].alpha_mode, TileAlphaMode::Blend);
+        assert_eq!(mats[3].base_color, [0.8, 0.8, 0.8, 0.0]);
     }
 }

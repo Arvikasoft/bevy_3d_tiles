@@ -28,7 +28,7 @@ mod normals;
 
 pub use extract::{
     ExtractOptions, ExtractedMaterial, ExtractedMeshes, ExtractedPrimitive, ExtractedTexture,
-    TextureWrap, TileImage, extract_tile_meshes,
+    TextureWrap, TileAlphaMode, TileImage, extract_tile_meshes,
 };
 pub use normals::compute_normals;
 

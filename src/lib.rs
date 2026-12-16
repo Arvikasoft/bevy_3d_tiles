@@ -632,6 +632,23 @@ impl Tiles3dDecodeStats {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum AlphaModeKey {
+    Opaque,
+    Mask(u32),
+    Blend,
+}
+
+impl From<content::TileAlphaMode> for AlphaModeKey {
+    fn from(m: content::TileAlphaMode) -> Self {
+        match m {
+            content::TileAlphaMode::Opaque => Self::Opaque,
+            content::TileAlphaMode::Mask(cutoff) => Self::Mask(cutoff.to_bits()),
+            content::TileAlphaMode::Blend => Self::Blend,
+        }
+    }
+}
+
 /// Every PBR factor the crate sets on an UNTEXTURED tile material, bit-exact.
 /// Two untextured primitives with equal keys need the same `StandardMaterial`.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -641,6 +658,7 @@ struct MaterialKey {
     roughness: u32,
     unlit: bool,
     double_sided: bool,
+    alpha_mode: AlphaModeKey,
 }
 
 impl MaterialKey {
@@ -651,6 +669,7 @@ impl MaterialKey {
             roughness: m.roughness.to_bits(),
             unlit: m.unlit,
             double_sided: m.double_sided,
+            alpha_mode: m.alpha_mode.into(),
         }
     }
 }
@@ -660,8 +679,9 @@ impl MaterialKey {
 /// to enter the key too, and can never make two different primitives share one.
 /// A textured primitive is `StandardMaterial { base_color_texture, ..material_for(key) }`.
 ///
-/// Opaque: no discard and no alpha, so the GPU keeps early-Z under the dense
-/// overdraw of photogrammetry tiles.
+/// Defaults to `AlphaMode::Opaque` (no discard and no alpha, so the GPU keeps
+/// early-Z under the dense overdraw of photogrammetry tiles), while honouring
+/// authored glTF `MASK` and `BLEND` modes.
 fn material_for(key: MaterialKey) -> StandardMaterial {
     let [r, g, b, a] = key.base_color.map(f32::from_bits);
     StandardMaterial {
@@ -669,6 +689,11 @@ fn material_for(key: MaterialKey) -> StandardMaterial {
         metallic: f32::from_bits(key.metallic),
         perceptual_roughness: f32::from_bits(key.roughness),
         unlit: key.unlit,
+        alpha_mode: match key.alpha_mode {
+            AlphaModeKey::Opaque => AlphaMode::Opaque,
+            AlphaModeKey::Mask(cutoff) => AlphaMode::Mask(f32::from_bits(cutoff)),
+            AlphaModeKey::Blend => AlphaMode::Blend,
+        },
         cull_mode: if key.double_sided {
             None
         } else {
@@ -4529,6 +4554,19 @@ mod tests {
                     ..Default::default()
                 },
                 DecodedMaterial {
+                    alpha_mode: content::TileAlphaMode::Mask(0.5),
+                    ..Default::default()
+                },
+                DecodedMaterial {
+                    alpha_mode: content::TileAlphaMode::Mask(0.25),
+                    ..Default::default()
+                },
+                DecodedMaterial {
+                    alpha_mode: content::TileAlphaMode::Blend,
+                    base_color: [1.0, 1.0, 1.0, 0.5],
+                    ..Default::default()
+                },
+                DecodedMaterial {
                     base_color_image: Some(Image::default()),
                     roughness: 0.25,
                     ..Default::default()
@@ -4557,7 +4595,7 @@ mod tests {
                 base_color_texture: got.base_color_texture.clone(),
                 ..material_for(MaterialKey::of(&decoded))
             };
-            assert_eq!(got.base_color_texture.is_some(), i == 7);
+            assert_eq!(got.base_color_texture.is_some(), i == 10);
             assert_eq!(format!("{got:?}"), format!("{want:?}"), "factor set {i}");
         }
     }
