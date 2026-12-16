@@ -60,7 +60,7 @@ use super::draco;
 // `content::DecodeError` etc. keep working.
 pub use bevy_3d_tiles_prepare::{
     DecodeError, DecodeStage, ExtractOptions, ExtractedMaterial, ExtractedMeshes,
-    ExtractedPrimitive, ExtractedTexture, PreparedTile, TextureWrap, TileImage,
+    ExtractedPrimitive, ExtractedTexture, PreparedTile, TextureWrap, TileAlphaMode, TileImage,
     extract_tile_meshes, prepare_tile, prepare_tile_extracting,
 };
 
@@ -235,6 +235,8 @@ pub struct DecodedMaterial {
     /// `KHR_materials_unlit` — photogrammetry/satellite content ships baked
     /// lighting (Google P3DT requires this extension); re-lighting it dims.
     pub unlit: bool,
+    /// glTF `alphaMode` / `alphaCutoff`. Defaults to [`TileAlphaMode::Opaque`].
+    pub alpha_mode: TileAlphaMode,
     /// The host's token for a base-colour texture it decoded itself
     /// ([`TileImage::Host`]). `base_color_image` is then the data-less
     /// destination texture, which the [`crate::TileTextureHook`] fills when the
@@ -253,8 +255,28 @@ impl Default for DecodedMaterial {
             roughness: 1.0,
             double_sided: false,
             unlit: false,
+            alpha_mode: TileAlphaMode::Opaque,
             base_color_host: None,
         }
+    }
+}
+
+/// True when a primitive cannot contribute any visible pixel under glTF 2.0
+/// alpha semantics (`alpha = baseColorFactor.a * baseColorTexture.a * COLOR_0.a`
+/// under `BLEND`), e.g. Skyline / TerraExplorer invisible "floor" layers with
+/// `alphaMode: "BLEND"` and `baseColorFactor.a == 0.0`. Skipping them at decode
+/// avoids both invisible transparent draw calls and phantom raycast hits.
+fn is_invisible_blend(alpha_mode: TileAlphaMode, base_color: [f32; 4]) -> bool {
+    matches!(alpha_mode, TileAlphaMode::Blend) && base_color[3] <= 0.0
+}
+
+fn decode_alpha_mode(material: &gltf::Material<'_>) -> TileAlphaMode {
+    match material.alpha_mode() {
+        gltf::material::AlphaMode::Opaque => TileAlphaMode::Opaque,
+        gltf::material::AlphaMode::Mask => {
+            TileAlphaMode::Mask(material.alpha_cutoff().unwrap_or(0.5))
+        }
+        gltf::material::AlphaMode::Blend => TileAlphaMode::Blend,
     }
 }
 
@@ -867,6 +889,13 @@ fn decode_node(
         for primitive in mesh.primitives() {
             match primitive.mode() {
                 gltf::mesh::Mode::Triangles => {
+                    let gltf_mat = primitive.material();
+                    if is_invisible_blend(
+                        decode_alpha_mode(&gltf_mat),
+                        gltf_mat.pbr_metallic_roughness().base_color_factor(),
+                    ) {
+                        continue;
+                    }
                     out.push(DecodedItem::Mesh(Box::new(decode_primitive(
                         &primitive, global, blob, feat, mesh_ix,
                     )?)));
@@ -1019,7 +1048,11 @@ fn items_from_extracted(
     // of copying its pixels.
     let mut uses = vec![0u32; textures.len()];
     for p in &primitives {
-        if let Some(n) = material_of(p)
+        let mat = material_of(p);
+        if is_invisible_blend(mat.alpha_mode, mat.base_color) {
+            continue;
+        }
+        if let Some(n) = mat
             .base_color_texture
             .and_then(|ix| uses.get_mut(ix as usize))
         {
@@ -1028,6 +1061,12 @@ fn items_from_extracted(
     }
     let mut out = Vec::with_capacity(primitives.len());
     for p in &mut primitives {
+        // No material index = the glTF default material, which is what the
+        // `gltf` crate hands the inline route for the same primitive.
+        let material = material_of(&*p);
+        if is_invisible_blend(material.alpha_mode, material.base_color) {
+            continue;
+        }
         let features = match feat {
             Some(ctx) => {
                 // The worker built the tables (prepare 0.3). A hook that sends
@@ -1040,9 +1079,6 @@ fn items_from_extracted(
             }
             None => None,
         };
-        // No material index = the glTF default material, which is what the
-        // `gltf` crate hands the inline route for the same primitive.
-        let material = material_of(&*p);
         let texture = match material.base_color_texture {
             Some(ix) => {
                 let ix = ix as usize;
@@ -1162,6 +1198,7 @@ fn material_from_extracted(
         roughness: m.roughness,
         double_sided: m.double_sided,
         unlit: m.unlit,
+        alpha_mode: m.alpha_mode,
         ..DecodedMaterial::default()
     };
     if let Some(t) = texture {
@@ -1258,6 +1295,7 @@ fn decode_material(
         roughness: pbr.roughness_factor(),
         double_sided: material.double_sided(),
         unlit: material.unlit(),
+        alpha_mode: decode_alpha_mode(material),
         ..DecodedMaterial::default()
     };
     if let Some(info) = pbr.base_color_texture() {
@@ -2392,6 +2430,7 @@ pub(crate) mod tests {
             assert_eq!(mx.roughness, my.roughness, "roughness");
             assert_eq!(mx.double_sided, my.double_sided, "double_sided");
             assert_eq!(mx.unlit, my.unlit, "unlit");
+            assert_eq!(mx.alpha_mode, my.alpha_mode, "alpha_mode");
             match (&mx.base_color_image, &my.base_color_image) {
                 (None, None) => {}
                 (Some(ix), Some(iy)) => {
@@ -3272,5 +3311,114 @@ pub(crate) mod tests {
         let fallen =
             block_on(decode_tile_with(&glb, false, Some(&broken))).expect("fallback decode");
         assert_tiles_equal(&inline, &fallen);
+    }
+
+    /// Build a minimal single-triangle GLB with one authored material JSON object.
+    fn glb_with_material(material_json: &serde_json::Value) -> Vec<u8> {
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut bin = Vec::with_capacity(36);
+        for p in positions.iter().flatten() {
+            bin.extend_from_slice(&p.to_le_bytes());
+        }
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": bin.len() }],
+            "accessors": [{
+                "bufferView": 0,
+                "componentType": 5126,
+                "count": 3,
+                "type": "VEC3",
+                "min": [0.0, 0.0, 0.0],
+                "max": [1.0, 1.0, 0.0]
+            }],
+            "materials": [material_json],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 }, "material": 0 }] }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        assemble_glb(&serde_json::to_vec(&doc).unwrap(), &bin)
+    }
+
+    fn wrap_b3dm(glb: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(28 + glb.len());
+        out.extend_from_slice(b"b3dm");
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&((28 + glb.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes()); // feature table JSON len
+        out.extend_from_slice(&0u32.to_le_bytes()); // feature table BIN len
+        out.extend_from_slice(&0u32.to_le_bytes()); // batch table JSON len
+        out.extend_from_slice(&0u32.to_le_bytes()); // batch table BIN len
+        out.extend_from_slice(glb);
+        out
+    }
+
+    #[test]
+    fn alpha_mode_honoured_and_invisible_blend_floor_skipped_on_both_routes() {
+        use bevy::tasks::block_on;
+
+        let extract_hook: Arc<crate::api::TilePrepareFn> =
+            Arc::new(|bytes, geo| Box::pin(async move { prepare_tile_extracting(bytes, geo) }));
+
+        // 1. Skyline / TerraExplorer invisible floor: BLEND + alpha 0 → skipped (both GLB and b3dm).
+        let floor_glb = glb_with_material(&serde_json::json!({
+            "alphaMode": "BLEND",
+            "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.8, 0.8, 0.0] }
+        }));
+        let inline = block_on(decode_tile(&floor_glb, false)).expect("inline GLB decode");
+        let extracted = block_on(decode_tile_with(&floor_glb, false, Some(&extract_hook)))
+            .expect("extracted GLB decode");
+        assert!(inline.items.is_empty(), "BLEND alpha=0 GLB primitive must be skipped");
+        assert_tiles_equal(&inline, &extracted);
+
+        let floor_b3dm = wrap_b3dm(&floor_glb);
+        let inline_b3dm = block_on(decode_tile(&floor_b3dm, false)).expect("inline b3dm decode");
+        let extracted_b3dm = block_on(decode_tile_with(&floor_b3dm, false, Some(&extract_hook)))
+            .expect("extracted b3dm decode");
+        assert!(inline_b3dm.items.is_empty(), "BLEND alpha=0 b3dm primitive must be skipped (inline)");
+        assert!(extracted_b3dm.items.is_empty(), "BLEND alpha=0 b3dm primitive must be skipped (extracted)");
+
+        // 2. Translucent BLEND (alpha > 0) is preserved with TileAlphaMode::Blend.
+        let glass_glb = glb_with_material(&serde_json::json!({
+            "alphaMode": "BLEND",
+            "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.8, 0.8, 0.35] }
+        }));
+        let inline = block_on(decode_tile(&glass_glb, false)).expect("inline decode");
+        let extracted =
+            block_on(decode_tile_with(&glass_glb, false, Some(&extract_hook))).expect("extracted");
+        assert_tiles_equal(&inline, &extracted);
+        let DecodedItem::Mesh(p) = &inline.items[0] else { panic!("expected mesh") };
+        assert_eq!(p.material.alpha_mode, TileAlphaMode::Blend);
+        assert_eq!(p.material.base_color[3], 0.35);
+
+        // 3. MASK honours custom alphaCutoff (and defaults to 0.5).
+        let mask_glb = glb_with_material(&serde_json::json!({
+            "alphaMode": "MASK",
+            "alphaCutoff": 0.25
+        }));
+        let inline = block_on(decode_tile(&mask_glb, false)).expect("inline decode");
+        let extracted =
+            block_on(decode_tile_with(&mask_glb, false, Some(&extract_hook))).expect("extracted");
+        assert_tiles_equal(&inline, &extracted);
+        let DecodedItem::Mesh(p) = &inline.items[0] else { panic!("expected mesh") };
+        assert_eq!(p.material.alpha_mode, TileAlphaMode::Mask(0.25));
+
+        // 4. OPAQUE ignores baseColorFactor.a == 0 per glTF 2.0 spec and is NOT skipped.
+        let opaque_zero_alpha = glb_with_material(&serde_json::json!({
+            "alphaMode": "OPAQUE",
+            "pbrMetallicRoughness": { "baseColorFactor": [0.8, 0.8, 0.8, 0.0] }
+        }));
+        let inline = block_on(decode_tile(&opaque_zero_alpha, false)).expect("inline decode");
+        let extracted = block_on(decode_tile_with(
+            &opaque_zero_alpha,
+            false,
+            Some(&extract_hook),
+        ))
+        .expect("extracted");
+        assert_eq!(inline.items.len(), 1, "OPAQUE must not be skipped when alpha=0");
+        assert_tiles_equal(&inline, &extracted);
+        let DecodedItem::Mesh(p) = &inline.items[0] else { panic!("expected mesh") };
+        assert_eq!(p.material.alpha_mode, TileAlphaMode::Opaque);
     }
 }
