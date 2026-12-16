@@ -3369,15 +3369,24 @@ pub(crate) mod tests {
         let inline = block_on(decode_tile(&floor_glb, false)).expect("inline GLB decode");
         let extracted = block_on(decode_tile_with(&floor_glb, false, Some(&extract_hook)))
             .expect("extracted GLB decode");
-        assert!(inline.items.is_empty(), "BLEND alpha=0 GLB primitive must be skipped");
+        assert!(
+            inline.items.is_empty(),
+            "BLEND alpha=0 GLB primitive must be skipped"
+        );
         assert_tiles_equal(&inline, &extracted);
 
         let floor_b3dm = wrap_b3dm(&floor_glb);
         let inline_b3dm = block_on(decode_tile(&floor_b3dm, false)).expect("inline b3dm decode");
         let extracted_b3dm = block_on(decode_tile_with(&floor_b3dm, false, Some(&extract_hook)))
             .expect("extracted b3dm decode");
-        assert!(inline_b3dm.items.is_empty(), "BLEND alpha=0 b3dm primitive must be skipped (inline)");
-        assert!(extracted_b3dm.items.is_empty(), "BLEND alpha=0 b3dm primitive must be skipped (extracted)");
+        assert!(
+            inline_b3dm.items.is_empty(),
+            "BLEND alpha=0 b3dm primitive must be skipped (inline)"
+        );
+        assert!(
+            extracted_b3dm.items.is_empty(),
+            "BLEND alpha=0 b3dm primitive must be skipped (extracted)"
+        );
 
         // 2. Translucent BLEND (alpha > 0) is preserved with TileAlphaMode::Blend.
         let glass_glb = glb_with_material(&serde_json::json!({
@@ -3388,7 +3397,9 @@ pub(crate) mod tests {
         let extracted =
             block_on(decode_tile_with(&glass_glb, false, Some(&extract_hook))).expect("extracted");
         assert_tiles_equal(&inline, &extracted);
-        let DecodedItem::Mesh(p) = &inline.items[0] else { panic!("expected mesh") };
+        let DecodedItem::Mesh(p) = &inline.items[0] else {
+            panic!("expected mesh")
+        };
         assert_eq!(p.material.alpha_mode, TileAlphaMode::Blend);
         assert_eq!(p.material.base_color[3], 0.35);
 
@@ -3401,7 +3412,9 @@ pub(crate) mod tests {
         let extracted =
             block_on(decode_tile_with(&mask_glb, false, Some(&extract_hook))).expect("extracted");
         assert_tiles_equal(&inline, &extracted);
-        let DecodedItem::Mesh(p) = &inline.items[0] else { panic!("expected mesh") };
+        let DecodedItem::Mesh(p) = &inline.items[0] else {
+            panic!("expected mesh")
+        };
         assert_eq!(p.material.alpha_mode, TileAlphaMode::Mask(0.25));
 
         // 4. OPAQUE ignores baseColorFactor.a == 0 per glTF 2.0 spec and is NOT skipped.
@@ -3416,9 +3429,15 @@ pub(crate) mod tests {
             Some(&extract_hook),
         ))
         .expect("extracted");
-        assert_eq!(inline.items.len(), 1, "OPAQUE must not be skipped when alpha=0");
+        assert_eq!(
+            inline.items.len(),
+            1,
+            "OPAQUE must not be skipped when alpha=0"
+        );
         assert_tiles_equal(&inline, &extracted);
-        let DecodedItem::Mesh(p) = &inline.items[0] else { panic!("expected mesh") };
+        let DecodedItem::Mesh(p) = &inline.items[0] else {
+            panic!("expected mesh")
+        };
         assert_eq!(p.material.alpha_mode, TileAlphaMode::Opaque);
     }
 }
