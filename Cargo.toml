@@ -1,6 +1,6 @@
 [package]
 name = "bevy_3d_tiles"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.97.1"
 description = "OGC 3D Tiles streaming renderer for Bevy — packed .3tz ranged reader, per-tile SSE traversal, glTF + legacy b3dm tile content, KTX2 + meshopt (+ Draco read), EXT_mesh_features picking, ECEF georeferencing, Google Photorealistic 3D Tiles. Native + WebGPU/wasm."
@@ -32,7 +32,7 @@ splats = ["dep:bevy_gaussian_splatting"]
 # is re-exported here so downstream never notices the split; a host's Web
 # Worker links the prepare crate ALONE (no bevy).
 # Version-lockstep: publish both crates together (see prepare/Cargo.toml).
-bevy_3d_tiles_prepare = { version = "0.3.0", path = "prepare" }
+bevy_3d_tiles_prepare = { version = "0.3.2", path = "prepare" }
 # Caret range: a library that pins a patch release forces every consumer on a
 # newer 0.20.x to patch it out (0.3.0–0.5.0 pinned `=0.19.0`). Apps pin
 # exactly. Cargo unifies caret ranges, so `Assets<PointCloud>` still

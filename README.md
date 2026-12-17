@@ -344,6 +344,16 @@ attribution lines whenever tiles are visible, and bring your own API key
 
 ## Upgrading
 
+### 0.7.1 → 0.7.2
+
+No API change (`bevy_3d_tiles_prepare` 0.3.2). One fix:
+
+- Tile materials now honour glTF `alphaMode` (`OPAQUE`, `MASK` with
+  `alphaCutoff`, `BLEND`), and primitives with `alphaMode: BLEND` and
+  `baseColorFactor[3] <= 0.0` are skipped instead of rendering as opaque
+  solid surfaces (while `OPAQUE` primitives with `alpha == 0` are still
+  drawn per glTF 2.0).
+
 ### 0.7.0 → 0.7.1
 
 No API change. Two fixes:
