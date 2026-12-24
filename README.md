@@ -344,9 +344,10 @@ attribution lines whenever tiles are visible, and bring your own API key
 
 ## Upgrading
 
-### Unreleased
+### 0.7.2 → 0.7.3
 
-Additive; no existing figure changes meaning.
+No API break, and no existing figure changes meaning (`bevy_3d_tiles_prepare`
+stays at 0.3.2). One addition:
 
 - `Tiles3dSets::resident_feature_bytes()` reports the resident bytes of the
   feature tables: the per-triangle feature ids and the resolved owner tables
@@ -357,8 +358,6 @@ Additive; no existing figure changes meaning.
   contract as those two: O(1), as of the end of the last `Tiles3dSet::Drive`.
   Tiles without feature metadata, and feature tiles on a set with no
   `TileFeatureResolver`, count 0.
-- `TileSlot::Ready` is crate-private, so the new `feature_bytes` field on it is
-  not a break.
 
 ### 0.7.1 → 0.7.2
 
