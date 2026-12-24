@@ -5629,14 +5629,18 @@ mod tests {
         let owner = std::mem::size_of::<String>() + "owner:a".len();
         let want = (2 * 4 + 2 * owner + 2 * 4) as u64;
         let sets = app.world().resource::<Tiles3dSets>();
-        let TileSlot::Ready { feature_bytes, .. } = sets.sets[0].slots[LEAF] else {
+        let TileSlot::Ready {
+            feature_bytes,
+            cpu_bytes,
+            ..
+        } = sets.sets[0].slots[LEAF]
+        else {
             panic!("landed");
         };
         assert_eq!(feature_bytes, want);
         assert_eq!(sets.resident_feature_bytes(), want, "Drive's O(1) figure");
-        let cpu = sets.resident_cpu_bytes();
-        // The figure is additive: the CPU figure is the pick copy alone.
-        assert_eq!(cpu, 6 * 12 + 6 * 4 + 24);
+        // Additive: the tile's CPU figure is still the pick copy alone.
+        assert_eq!(cpu_bytes, 6 * 12 + 6 * 4 + 24);
     }
 
     #[test]
