@@ -3067,6 +3067,7 @@ mod tests {
                     entity: None,
                     bytes: 1,
                     cpu_bytes: 1,
+                    feature_bytes: 0,
                 },
                 _ => crate::TileSlot::NotLoaded,
             })
@@ -3129,6 +3130,7 @@ mod tests {
             entity: None,
             bytes: 1,
             cpu_bytes: 1,
+            feature_bytes: 0,
         };
         let slots = [
             crate::TileSlot::NotLoaded,
@@ -3217,6 +3219,7 @@ mod tests {
                         entity: None,
                         bytes: 1,
                         cpu_bytes: 1,
+                        feature_bytes: 0,
                     },
                     TileContent::Pending if in_flight[i] => {
                         crate::TileSlot::InFlight { generation: 1 }

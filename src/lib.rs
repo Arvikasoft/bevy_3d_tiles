@@ -420,6 +420,10 @@ enum TileSlot {
         /// What the tile costs in CPU memory now (pick copies, plus full meshes
         /// for a `main_world_meshes` set) — [`Tiles3dSets::resident_cpu_bytes`].
         cpu_bytes: u64,
+        /// What the tile's feature tables cost in CPU memory (the per-triangle
+        /// feature ids and the resolved owner tables kept for picking) —
+        /// [`Tiles3dSets::resident_feature_bytes`].
+        feature_bytes: u64,
     },
     /// Terminal fetch/decode failure — never re-queued this session.
     Failed,
@@ -754,6 +758,8 @@ pub struct Tiles3dSets {
     resident_bytes: u64,
     /// [`Tiles3dSets::resident_cpu_bytes`], kept exactly like `resident_bytes`.
     resident_cpu: u64,
+    /// [`Tiles3dSets::resident_feature_bytes`], kept exactly like `resident_bytes`.
+    resident_feature: u64,
     /// Feature owner ids interned at tile build (`build_tile_cache`).
     owners: FeatureOwners,
     /// Feature primitives decoded since the last `apply_feature_visibility`,
@@ -770,16 +776,19 @@ struct FreshFeatureItem {
     main_world: bool,
 }
 
-/// Ready (resident) `(decoded, cpu)` bytes across `sets` — the slow sum the
-/// cache replaces, kept for Drive's rare early-return path.
-fn ready_bytes(sets: &[ActiveTileset]) -> (u64, u64) {
+/// Ready (resident) `(decoded, cpu, feature)` bytes across `sets` — the slow
+/// sum the cache replaces, kept for Drive's rare early-return path.
+fn ready_bytes(sets: &[ActiveTileset]) -> (u64, u64, u64) {
     sets.iter()
         .flat_map(|s| s.slots.iter())
-        .fold((0, 0), |(b, c), slot| match slot {
+        .fold((0, 0, 0), |(b, c, f), slot| match slot {
             TileSlot::Ready {
-                bytes, cpu_bytes, ..
-            } => (b + bytes, c + cpu_bytes),
-            _ => (b, c),
+                bytes,
+                cpu_bytes,
+                feature_bytes,
+                ..
+            } => (b + bytes, c + cpu_bytes, f + feature_bytes),
+            _ => (b, c, f),
         })
 }
 
@@ -814,6 +823,20 @@ impl Tiles3dSets {
     /// geometry bytes, what the memory valve budgets) so the cut is unchanged.
     pub fn resident_cpu_bytes(&self) -> u64 {
         self.resident_cpu
+    }
+
+    /// What the resident feature tables cost in CPU memory NOW, across all
+    /// sets: the per-triangle feature ids and the resolved owner tables that
+    /// [`TileFeaturePick`] serves picking from (tables shared by a tile's
+    /// primitives are counted once). Tiles without feature metadata, and
+    /// feature tiles on a set with no [`TileFeatureResolver`], count 0.
+    ///
+    /// Additive: it is in neither [`Tiles3dSets::resident_content_bytes`] nor
+    /// [`Tiles3dSets::resident_cpu_bytes`], which keep their meaning. A host
+    /// that wants the full heap figure adds it to the CPU figure. Same "as of
+    /// the last Drive", O(1) contract as the other two.
+    pub fn resident_feature_bytes(&self) -> u64 {
+        self.resident_feature
     }
 
     /// Root-volume bounding sphere of the tileset anchored to `anchor`, in
@@ -1483,19 +1506,21 @@ fn receive_tiles3d(
                         // Resident cost = decoded geometry bytes, measured from
                         // the actual buffers (not the raw content len — see
                         // `content::resident_cost_bytes`).
-                        let Some((cache, resident_cost, cpu_bytes)) = build_tile_cache(
-                            &mut meshes,
-                            &mut materials,
-                            &mut material_cache,
-                            &mut images,
-                            &texture_hook,
-                            renderers,
-                            &resolver,
-                            set,
-                            items,
-                            owners,
-                            fresh,
-                        ) else {
+                        let Some((cache, resident_cost, cpu_bytes, feature_bytes)) =
+                            build_tile_cache(
+                                &mut meshes,
+                                &mut materials,
+                                &mut material_cache,
+                                &mut images,
+                                &texture_hook,
+                                renderers,
+                                &resolver,
+                                set,
+                                items,
+                                owners,
+                                fresh,
+                            )
+                        else {
                             // The host no longer holds one of its textures:
                             // nothing was spawned, and the cut re-requests the
                             // tile, which decodes again with fresh ones (the
@@ -1521,6 +1546,7 @@ fn receive_tiles3d(
                             entity: Some(entity),
                             bytes: resident_cost,
                             cpu_bytes,
+                            feature_bytes,
                         };
                     }
                     Err(e) => {
@@ -1884,7 +1910,7 @@ fn build_tile_cache(
     mut items: Vec<DecodedItem>,
     owners: &mut FeatureOwners,
     fresh: &mut Vec<FreshFeatureItem>,
-) -> Option<(Vec<CachedItem>, u64, u64)> {
+) -> Option<(Vec<CachedItem>, u64, u64, u64)> {
     let host_textures = bind_host_textures(images, texture_hook, &mut items)?;
     let anchor = set.owner_id.as_deref();
     // Feature highlight: a feature tile under an owner resolves its feature
@@ -1894,7 +1920,7 @@ fn build_tile_cache(
     // resolves to the anchor anyway.
     let has_resolver = anchor.is_some() && resolver.0.is_some();
     let mut cache = Vec::with_capacity(items.len());
-    let (mut resident, mut cpu) = (0u64, 0u64);
+    let (mut resident, mut cpu, mut feature) = (0u64, 0u64, 0u64);
     // Resolved owners (and their interned ordinals), memoised by the
     // `node_of_feature` table they came from. Decode builds ONE table per tile
     // and shares it across the tile's primitives, so the resolver runs once per
@@ -1959,6 +1985,7 @@ fn build_tile_cache(
                                 );
                                 let ix: Arc<[u32]> =
                                     resolved.iter().map(|o| owners.intern(o)).collect();
+                                feature += owner_table_bytes(&resolved, &ix);
                                 tile_owners = Some((
                                     f.node_of_feature,
                                     Arc::clone(&resolved),
@@ -1967,6 +1994,7 @@ fn build_tile_cache(
                                 (resolved, ix)
                             }
                         };
+                        feature += f.feature_of_triangle.len() as u64 * 4;
                         let pick = TileFeaturePick {
                             feature_of_triangle: f.feature_of_triangle.into(),
                             owner_of_feature,
@@ -2020,7 +2048,16 @@ fn build_tile_cache(
             }
         }
     }
-    Some((cache, resident, cpu))
+    Some((cache, resident, cpu, feature))
+}
+
+/// Heap bytes of one tile's resolved owner table plus its interned ordinals.
+fn owner_table_bytes(resolved: &[String], ix: &[u32]) -> u64 {
+    let strings: usize = resolved
+        .iter()
+        .map(|o| std::mem::size_of::<String>() + o.len())
+        .sum();
+    (strings + std::mem::size_of_val(ix)) as u64
 }
 
 /// Add and bind every host-decoded texture of one tile, taking each such
@@ -2530,6 +2567,7 @@ fn drive_tiles3d(
         next_generation,
         resident_bytes: resident_cache,
         resident_cpu: cpu_cache,
+        resident_feature: feature_cache,
         ..
     } = &mut *sets;
     *frame += 1;
@@ -2560,6 +2598,7 @@ fn drive_tiles3d(
     if sets.is_empty() {
         *resident_cache = 0;
         *cpu_cache = 0;
+        *feature_cache = 0;
         if *credits != TilesetCredits::default() {
             *credits = TilesetCredits::default();
         }
@@ -2567,7 +2606,7 @@ fn drive_tiles3d(
     }
     let Ok((cam_entity, cam, cam_gt, proj, frustum)) = camera.single() else {
         // Rare (no streaming camera yet), so the O(slots) sum is fine here.
-        (*resident_cache, *cpu_cache) = ready_bytes(sets);
+        (*resident_cache, *cpu_cache, *feature_cache) = ready_bytes(sets);
         return;
     };
 
@@ -2595,17 +2634,19 @@ fn drive_tiles3d(
     // pressure (its global memory ledger) folds into the same product.
     // Quality degradation beats "memory access out of bounds"
     // (see Tiles3dConfig::memory_budget_bytes).
-    let (mut resident_bytes, mut cpu_bytes): (u64, u64) = (0, 0);
+    let (mut resident_bytes, mut cpu_bytes, mut feature_total): (u64, u64, u64) = (0, 0, 0);
     let mut in_flight_total: usize = 0;
     for slot in sets.iter().flat_map(|s| s.slots.iter()) {
         match slot {
             TileSlot::Ready {
                 bytes,
                 cpu_bytes: c,
+                feature_bytes: f,
                 ..
             } => {
                 resident_bytes += *bytes;
                 cpu_bytes += *c;
+                feature_total += *f;
             }
             TileSlot::InFlight { .. } => in_flight_total += 1,
             _ => {}
@@ -2614,6 +2655,7 @@ fn drive_tiles3d(
     // The evictions below subtract from it, so it ends the frame exact.
     *resident_cache = resident_bytes;
     *cpu_cache = cpu_bytes;
+    *feature_cache = feature_total;
     let pressure = (memory_pressure_factor(resident_bytes, config.memory_budget_bytes)
         * f64::from(config.external_pressure.max(1.0)))
     .min(8.0);
@@ -3172,6 +3214,7 @@ fn drive_tiles3d(
                 entity,
                 bytes,
                 cpu_bytes,
+                feature_bytes,
             } = set.slots[i]
             {
                 if let Some(e) = entity {
@@ -3183,6 +3226,7 @@ fn drive_tiles3d(
                 set.slots[i] = TileSlot::NotLoaded;
                 *resident_cache = resident_cache.saturating_sub(bytes);
                 *cpu_cache = cpu_cache.saturating_sub(cpu_bytes);
+                *feature_cache = feature_cache.saturating_sub(feature_bytes);
             }
         }
 
@@ -3915,6 +3959,7 @@ mod tests {
                     entity: None,
                     bytes: TEST_TILE_BYTES,
                     cpu_bytes: TEST_TILE_BYTES,
+                    feature_bytes: 0,
                 };
                 n
             ],
@@ -4180,6 +4225,7 @@ mod tests {
                 entity: Some(Entity::from_raw_u32(1).unwrap()),
                 bytes: TEST_TILE_BYTES,
                 cpu_bytes: TEST_TILE_BYTES,
+                feature_bytes: 0,
             };
             tree.len()
         ];
@@ -4187,6 +4233,7 @@ mod tests {
             entity: None,
             bytes: TEST_TILE_BYTES,
             cpu_bytes: TEST_TILE_BYTES,
+            feature_bytes: 0,
         };
         let mut want = vec![false; tree.len()];
         want[starved] = true;
@@ -4212,6 +4259,7 @@ mod tests {
                 entity: Some(Entity::from_raw_u32(1).unwrap()),
                 bytes: TEST_TILE_BYTES,
                 cpu_bytes: TEST_TILE_BYTES,
+                feature_bytes: 0,
             };
             tree.len()
         ];
@@ -4219,6 +4267,7 @@ mod tests {
             entity: None,
             bytes: TEST_TILE_BYTES,
             cpu_bytes: TEST_TILE_BYTES,
+            feature_bytes: 0,
         };
         let mut want = vec![false; tree.len()];
         want[0] = true;
@@ -5565,6 +5614,45 @@ mod tests {
     }
 
     #[test]
+    fn resident_feature_bytes_counts_feature_tables() {
+        let mut app = feature_app();
+        assert_eq!(
+            app.world()
+                .resource::<Tiles3dSets>()
+                .resident_feature_bytes(),
+            0
+        );
+        land_tile(&mut app, LEAF, vec![features_prim(&ab(), &[0, 1])]);
+        app.update();
+        // 2 triangles: 8 B of feature ids. Two owners ("owner:a", "owner:b",
+        // 7 bytes each) cost a String header each, plus 2 interned ordinals.
+        let owner = std::mem::size_of::<String>() + "owner:a".len();
+        let want = (2 * 4 + 2 * owner + 2 * 4) as u64;
+        let sets = app.world().resource::<Tiles3dSets>();
+        let TileSlot::Ready {
+            feature_bytes,
+            cpu_bytes,
+            ..
+        } = sets.sets[0].slots[LEAF]
+        else {
+            panic!("landed");
+        };
+        assert_eq!(feature_bytes, want);
+        assert_eq!(sets.resident_feature_bytes(), want, "Drive's O(1) figure");
+        // Additive: the tile's CPU figure is still the pick copy alone.
+        assert_eq!(cpu_bytes, 6 * 12 + 6 * 4 + 24);
+    }
+
+    #[test]
+    fn plain_tile_has_no_feature_bytes() {
+        let mut app = feature_app();
+        land_tile(&mut app, LEAF, vec![plain_prim(Default::default())]);
+        app.update();
+        let sets = app.world().resource::<Tiles3dSets>();
+        assert_eq!(sets.resident_feature_bytes(), 0);
+    }
+
+    #[test]
     fn build_submesh_on_extracted_mesh_does_not_panic() {
         use bevy::mesh::{Indices, PrimitiveTopology};
         let mut mesh = Mesh::new(
@@ -6460,6 +6548,7 @@ mod tests {
             entity: None,
             bytes: TEST_TILE_BYTES,
             cpu_bytes: TEST_TILE_BYTES,
+            feature_bytes: 0,
         };
         let slots = [TileSlot::NotLoaded, ready, TileSlot::NotLoaded];
         let params = SelectParams {
@@ -6686,6 +6775,7 @@ mod tests {
                 entity: None,
                 bytes: TEST_TILE_BYTES,
                 cpu_bytes: TEST_TILE_BYTES,
+                feature_bytes: 0,
             };
             n
         ];
@@ -6928,6 +7018,7 @@ mod tests {
             entity: None,
             bytes: TEST_TILE_BYTES,
             cpu_bytes: TEST_TILE_BYTES,
+            feature_bytes: 0,
         };
         let slots = [ready, ready, ready, TileSlot::NotLoaded];
         let params = SelectParams {
