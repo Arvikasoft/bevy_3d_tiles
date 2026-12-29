@@ -122,7 +122,7 @@ optional seams wire it into a host app:
 | `EcefOrigin` (Resource) | supply the ECEF→world matrix for georeferenced sets ([`geodesy::world_from_ecef`] for the common case) |
 | `Tiles3dCamera` (marker) | tag the camera SSE selection follows |
 | `TileOwner` (Component) | read it back — every spawned tile entity carries the attach's `owner_id`, so selection/highlight map to your domain |
-| `TileFeatureResolver` (Resource) | map `EXT_mesh_features` node paths to your own sub-entity ids |
+| `TileFeatureResolver` (Resource) | map `EXT_mesh_features` node paths, or the values of the property with the semantic `ID`, to your own sub-entity ids |
 | `TilePickMesh` (Component) | read it back — the CPU geometry of every tile mesh entity (positions, visible triangles with stable ordinals, a ray-restricted walk, `raycast()`), since tile meshes are `RENDER_WORLD`-only |
 | `HiddenTileFeatures` (Resource) | hide `EXT_mesh_features` features by resolved owner id; affected tiles are re-cut on the GPU in place |
 | `TileSseMultiplier` (Component) | per-set refine-threshold dial on the anchor — coarsen ground/background sets without touching the twins |
