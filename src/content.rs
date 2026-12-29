@@ -192,6 +192,8 @@ pub struct DecodedPrimitive {
     /// primitive's own frame (before `transform`). Computed off-thread on the
     /// extracted route. `None` only for a primitive with no positions.
     pub bounds: Option<[[f32; 3]; 2]>,
+    /// The tile has no `NORMAL` here and this decode computed smooth ones.
+    pub computed_normals: bool,
 }
 
 /// One decoded piece of tile content. A tile may carry several (multiple
@@ -956,6 +958,7 @@ fn decode_primitive(
         None => None,
     };
 
+    let computed_normals = buffers.normals.is_none();
     let mesh = mesh_from_buffers(&mut buffers);
     let material = decode_material(&primitive.material(), blob)?;
     Ok(DecodedPrimitive {
@@ -964,6 +967,7 @@ fn decode_primitive(
         material,
         features,
         bounds: buffers.bounds,
+        computed_normals,
     })
 }
 
@@ -1018,6 +1022,25 @@ fn mesh_from_buffers(p: &mut ExtractedPrimitive) -> Mesh {
         None => mesh.compute_normals(),
     }
     mesh
+}
+
+/// Replaces computed smooth normals with flat ones ([`crate::Tiles3dAttach::flat_normals`]).
+/// Triangle order does not change, so [`TileFeatures::feature_of_triangle`] still fits.
+#[allow(irrefutable_let_patterns)] // one variant with neither `points` nor `splats`
+pub(crate) fn flatten_computed_normals(items: &mut [DecodedItem]) {
+    for item in items {
+        if let DecodedItem::Mesh(p) = item
+            && p.computed_normals
+            && !p.material.unlit
+            && let Some(corners) = p.mesh.indices().map(Indices::len)
+            && corners.is_multiple_of(3)
+        {
+            p.mesh.duplicate_vertices();
+            p.mesh.compute_flat_normals();
+            p.mesh
+                .insert_indices(Indices::U32((0..corners as u32).collect()));
+        }
+    }
 }
 
 /// The extracted route: meshes straight from the hook's typed buffers —
@@ -1099,6 +1122,7 @@ fn items_from_extracted(
         };
         let transform = Mat4::from_cols_array(&p.transform);
         let bounds = p.bounds.or_else(|| bounds_of(&p.positions));
+        let computed_normals = p.normals.is_none();
         let mesh = mesh_from_buffers(p);
         out.push(DecodedItem::Mesh(Box::new(DecodedPrimitive {
             transform,
@@ -1106,6 +1130,7 @@ fn items_from_extracted(
             material: material_from_extracted(&material, texture),
             features,
             bounds,
+            computed_normals,
         })));
     }
     Ok(out)
@@ -2372,6 +2397,7 @@ pub(crate) mod tests {
             material: DecodedMaterial::default(),
             features: None,
             bounds: None,
+            computed_normals: false,
         }))];
         assert_eq!(resident_cost_bytes(&items), 36 + 24 + 12);
     }
@@ -3125,6 +3151,84 @@ pub(crate) mod tests {
         let img = p.material.base_color_image.as_ref().expect("destination");
         assert_eq!((img.width(), img.height()), (1, 1));
         assert!(img.data.is_none(), "the host fills it");
+    }
+
+    /// Two triangles folded 90 degrees along a shared edge, one feature each.
+    fn folded_tile(unlit: bool) -> Vec<u8> {
+        let mut bin: Vec<u8> = Vec::new();
+        for v in [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ]
+        .iter()
+        .flatten()
+        {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for i in [0u16, 1, 2, 0, 3, 1] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let extensions = match unlit {
+            true => serde_json::json!({ "KHR_materials_unlit": {} }),
+            false => serde_json::json!({}),
+        };
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_materials_unlit"],
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "mesh": 0 }],
+            "materials": [{ "extensions": extensions }],
+            "meshes": [{ "primitives": [{
+                "attributes": { "POSITION": 0 }, "indices": 1, "material": 0
+            }]}],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3",
+                  "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 1.0] },
+                { "bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 48 },
+                { "buffer": 0, "byteOffset": 48, "byteLength": 12 }
+            ],
+            "buffers": [{ "byteLength": bin.len() }]
+        });
+        assemble_glb(&serde_json::to_vec(&json).unwrap(), &bin)
+    }
+
+    #[test]
+    fn flat_normals_replace_only_computed_ones_of_lit_meshes() {
+        let mesh_of = |items: &[DecodedItem]| match &items[0] {
+            DecodedItem::Mesh(p) => p.mesh.clone(),
+            #[allow(unreachable_patterns)]
+            _ => panic!("not a mesh"),
+        };
+        let normals = |mesh: &Mesh| {
+            mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+                .and_then(|v| v.as_float3())
+                .unwrap()
+                .to_vec()
+        };
+        let mut lit = decode_glb(&folded_tile(false)).unwrap();
+        flatten_computed_normals(&mut lit);
+        let mesh = mesh_of(&lit);
+        assert_eq!(normals(&mesh)[..3], [[0.0, 0.0, 1.0]; 3]);
+        assert_eq!(normals(&mesh)[3..], [[0.0, 1.0, 0.0]; 3]);
+        assert_eq!(mesh.indices().map(Indices::len), Some(6));
+
+        let mut unlit = decode_glb(&folded_tile(true)).unwrap();
+        flatten_computed_normals(&mut unlit);
+        assert_eq!(normals(&mesh_of(&unlit)).len(), 4);
+
+        let mut given = decode_glb(&folded_tile(false)).unwrap();
+        #[allow(irrefutable_let_patterns)]
+        if let DecodedItem::Mesh(p) = &mut given[0] {
+            p.computed_normals = false;
+        }
+        flatten_computed_normals(&mut given);
+        assert_eq!(normals(&mesh_of(&given)).len(), 4);
     }
 
     /// `prepare::compute_normals` (the worker's) is bevy_mesh's

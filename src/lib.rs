@@ -335,6 +335,11 @@ pub struct Tiles3dAttach {
     /// main-world indices stay PRISTINE while [`HiddenTileFeatures`] cuts the GPU
     /// copy, so pick through [`TilePickMesh`] even then.
     pub main_world_meshes: bool,
+    /// Flat normals, as glTF asks for, on lit meshes whose tile has no `NORMAL`.
+    /// Default `false`: smooth normals. Shared vertices are duplicated, so such
+    /// a mesh takes more memory. A [`TilePrepareHook`] that extracts geometry
+    /// has to turn [`content::ExtractOptions::normals`] off for this to apply.
+    pub flat_normals: bool,
     /// Extra HTTP request headers for this tileset's requests (for example
     /// `Authorization`), asked for per request. The crate sends them only to the
     /// scheme, host and port of `url`; the contract is on [`TileRequestHeaders`].
@@ -353,6 +358,7 @@ impl std::fmt::Debug for Tiles3dAttach {
             .field("p3dt", &self.p3dt)
             .field("sse_threshold_px", &self.sse_threshold_px)
             .field("main_world_meshes", &self.main_world_meshes)
+            .field("flat_normals", &self.flat_normals)
             .field("request_headers", &self.request_headers)
             .finish()
     }
@@ -372,6 +378,7 @@ impl Default for Tiles3dAttach {
             p3dt: None,
             sse_threshold_px: None,
             main_world_meshes: false,
+            flat_normals: false,
             request_headers: None,
         }
     }
@@ -530,6 +537,8 @@ pub struct ActiveTileset {
     sse_threshold_px: Option<f64>,
     /// [`Tiles3dAttach::main_world_meshes`].
     main_world_meshes: bool,
+    /// [`Tiles3dAttach::flat_normals`].
+    flat_normals: bool,
     /// [`Tiles3dAttach::request_headers`] (`None` for a P3DT set).
     request_headers: Option<TileRequestHeaders>,
     /// Whether the anchor's placeholder cube has been stripped yet.
@@ -893,6 +902,7 @@ struct AttachTarget {
     owner_id: Option<String>,
     sse_threshold_px: Option<f64>,
     main_world_meshes: bool,
+    flat_normals: bool,
     request_headers: Option<TileRequestHeaders>,
 }
 
@@ -1089,6 +1099,7 @@ fn apply_attach_detach(
                 owner_id: msg.owner_id.clone(),
                 sse_threshold_px: msg.sse_threshold_px,
                 main_world_meshes: msg.main_world_meshes,
+                flat_normals: msg.flat_normals,
                 // A P3DT source has its own key: the host's headers never
                 // reach it.
                 request_headers: msg.request_headers.clone().filter(|_| msg.p3dt.is_none()),
@@ -1347,6 +1358,7 @@ fn receive_tiles3d(
                                 main_world_meshes: attach
                                     .as_ref()
                                     .is_some_and(|a| a.main_world_meshes),
+                                flat_normals: attach.as_ref().is_some_and(|a| a.flat_normals),
                                 request_headers: attach
                                     .as_ref()
                                     .and_then(|a| a.request_headers.clone()),
@@ -1941,6 +1953,7 @@ fn build_tile_cache(
                     material,
                     features,
                     bounds,
+                    computed_normals: _,
                 } = *prim;
                 let prim_transform = Transform::from_matrix(ptf);
                 // Untextured: the one shared material for these factors.
@@ -3285,6 +3298,7 @@ fn drive_tiles3d(
         let tx = channel.tx.clone();
         let set_id = set.id;
         let georeferenced = matches!(set.frame, SetFrame::Ecef { .. });
+        let flat_normals = set.flat_normals;
         let hook = prepare_hook.clone();
         let texture_hook = texture_hook.clone();
         fetch::spawn_io(async move {
@@ -3307,7 +3321,12 @@ fn drive_tiles3d(
                     texture_hook.as_ref(),
                 )
                 .await
-                .map(|tile| TileOutput::Content(Box::new(tile)))
+                .map(|mut tile| {
+                    if flat_normals {
+                        content::flatten_computed_normals(&mut tile.items);
+                    }
+                    TileOutput::Content(Box::new(tile))
+                })
                 .map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
@@ -3973,6 +3992,7 @@ mod tests {
             owner_id: None,
             sse_threshold_px: None,
             main_world_meshes: false,
+            flat_normals: false,
             request_headers: None,
             placeholder_cleared: true,
             last_cut: None,
@@ -5115,6 +5135,7 @@ mod tests {
                 node_of_feature: node_of_feature.clone(),
             }),
             bounds: None,
+            computed_normals: false,
         }))
     }
 
