@@ -888,8 +888,9 @@ pub fn bounds_of(positions: &[[f32; 3]]) -> Option<[[f32; 3]; 2]> {
 }
 
 /// Read the `nodePath` STRING property of `EXT_structural_metadata`'s first
-/// property table → `featureId → node path`. UINT32 string offsets (what our
-/// writer emits); other offset widths are unsupported (we control the writer).
+/// property table → `featureId → node path`. A table without `nodePath` gives
+/// the property whose schema semantic is `ID`. UINT32 string offsets (what our
+/// writer emits); other offset widths are unsupported.
 fn read_node_of_feature(
     json: &serde_json::Value,
     bin: Option<&[u8]>,
@@ -899,19 +900,29 @@ fn read_node_of_feature(
     if count == 0 {
         return Ok(Vec::new());
     }
-    let prop = &pt["properties"]["nodePath"];
+    let name = match pt["properties"]["nodePath"].is_null() {
+        false => "nodePath",
+        true => {
+            id_property_name(json, pt).ok_or("no nodePath property and none with semantic ID")?
+        }
+    };
+    let prop = &pt["properties"][name];
+    if !matches!(prop["stringOffsetType"].as_str(), None | Some("UINT32")) {
+        return Err(format!("{name} stringOffsetType is not UINT32"));
+    }
     let values_bv = prop["values"]
         .as_u64()
-        .ok_or("nodePath property without values")? as usize;
+        .ok_or_else(|| format!("{name} property without values"))? as usize;
     let offsets_bv = prop["stringOffsets"]
         .as_u64()
-        .ok_or("nodePath property without stringOffsets")? as usize;
+        .ok_or_else(|| format!("{name} property without stringOffsets"))?
+        as usize;
     let values =
-        buffer_view_slice(json, bin, values_bv).map_err(|e| format!("nodePath values: {e}"))?;
+        buffer_view_slice(json, bin, values_bv).map_err(|e| format!("{name} values: {e}"))?;
     let offsets =
-        buffer_view_slice(json, bin, offsets_bv).map_err(|e| format!("nodePath offsets: {e}"))?;
+        buffer_view_slice(json, bin, offsets_bv).map_err(|e| format!("{name} offsets: {e}"))?;
     if offsets.len() < (count + 1) * 4 {
-        return Err("nodePath stringOffsets too short".into());
+        return Err(format!("{name} stringOffsets too short"));
     }
     let read_u32 =
         |i: usize| u32::from_le_bytes(offsets[i * 4..i * 4 + 4].try_into().unwrap()) as usize;
@@ -920,10 +931,19 @@ fn read_node_of_feature(
         let (lo, hi) = (read_u32(i), read_u32(i + 1));
         let s = values
             .get(lo..hi)
-            .ok_or("nodePath string range out of bounds")?;
+            .ok_or_else(|| format!("{name} string range out of bounds"))?;
         out.push(String::from_utf8_lossy(s).into_owned());
     }
     Ok(out)
+}
+
+fn id_property_name<'a>(json: &'a serde_json::Value, table: &serde_json::Value) -> Option<&'a str> {
+    let class = table["class"].as_str()?;
+    json["extensions"]["EXT_structural_metadata"]["schema"]["classes"][class]["properties"]
+        .as_object()?
+        .iter()
+        .find(|(_, property)| property["semantic"] == "ID" && property["type"] == "STRING")
+        .map(|(name, _)| name.as_str())
 }
 
 /// Read accessor `index` as `Vec<[f32; N]>`. Supports float and the spec's
@@ -1999,6 +2019,29 @@ mod tests {
                 .remove("indices");
         }
         assemble_glb(&serde_json::to_vec(&json).unwrap(), &bin)
+    }
+
+    #[test]
+    fn a_table_without_node_paths_gives_its_id_property() {
+        let read = |semantic: &str, offset_type: &str| {
+            let glb = feature_tile(true);
+            let (json, bin) = split_glb(&glb).unwrap();
+            let mut json: serde_json::Value = serde_json::from_slice(json).unwrap();
+            json["extensions"]["EXT_structural_metadata"] = serde_json::json!({
+                "schema": { "classes": { "element": { "properties": {
+                    "class": { "type": "STRING" },
+                    "guid": { "type": "STRING", "semantic": semantic }
+                }}}},
+                "propertyTables": [{ "class": "element", "count": 2, "properties": {
+                    "class": { "values": 4, "stringOffsets": 4 },
+                    "guid": { "values": 3, "stringOffsets": 4, "stringOffsetType": offset_type }
+                }}]
+            });
+            read_node_of_feature(&json, bin)
+        };
+        assert_eq!(read("ID", "UINT32").unwrap(), ["A", "B/c"]);
+        assert!(read("NAME", "UINT32").is_err());
+        assert!(read("ID", "UINT16").is_err());
     }
 
     /// The worker builds the feature tables (UV1 `[fid, 0]` + the per-triangle
