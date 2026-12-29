@@ -68,8 +68,9 @@ pub use bevy_3d_tiles_prepare::{
 use bevy_3d_tiles_prepare::read_accessor;
 use bevy_3d_tiles_prepare::{
     DracoPrim, FeatureCtx, Marks, PreparedFeatures, assemble_glb, bounds_of, buffer_view_slice,
-    decode_meshopt_views, extract_planetary_root_offset, find_draco_prims, preprocess_basisu,
-    splice_draco, split_glb, strip_handled_extensions, tile_rtc_to_content_frame, unwrap_b3dm,
+    decode_meshopt_views, dequantize_attributes, extract_planetary_root_offset, find_draco_prims,
+    preprocess_basisu, splice_draco, split_glb, strip_handled_extensions,
+    tile_rtc_to_content_frame, unwrap_b3dm,
 };
 // `lib.rs` sniffs external tilesets with it (`looks_like_external_tileset`).
 pub(crate) use bevy_3d_tiles_prepare::memmem;
@@ -693,6 +694,11 @@ fn rewrite_and_decode(
         let current = new_bin.as_deref().or(bin);
         new_bin = Some(splice_draco(&mut json, current, &prims, decoded)?);
     }
+    if marks.quantized {
+        let mut floats = new_bin.unwrap_or_else(|| bin.unwrap_or_default().to_vec());
+        dequantize_attributes(&mut json, &mut floats)?;
+        new_bin = Some(floats);
+    }
     // KTX2/Basis textures: the gltf crate (1.4) doesn't resolve
     // KHR_texture_basisu — the KTX2 image hangs off the texture *extension*,
     // not the standard `source`. JSON-only; the KTX2 bytes stay put and
@@ -719,7 +725,7 @@ fn rewrite_and_decode(
     }
 
     let rebuilt;
-    let glb: &[u8] = if json_dirty || stripped || marks.meshopt || marks.basisu {
+    let glb: &[u8] = if json_dirty || stripped || marks.meshopt || marks.quantized || marks.basisu {
         let t = Instant::now();
         let json_bytes = serde_json::to_vec(&json).map_err(|e| format!("tile splice json: {e}"))?;
         rebuilt = assemble_glb(&json_bytes, bin.unwrap_or(&[]));
