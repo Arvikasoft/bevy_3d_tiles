@@ -115,6 +115,7 @@ pub struct Marks {
     pub copyright: bool,
     pub meshopt: bool,
     pub basisu: bool,
+    pub quantized: bool,
     pub features: bool,
 }
 
@@ -127,6 +128,7 @@ impl Marks {
             copyright: memmem(json, b"copyright"),
             meshopt: memmem(json, b"EXT_meshopt_compression"),
             basisu: memmem(json, b"KHR_texture_basisu"),
+            quantized: memmem(json, b"KHR_mesh_quantization"),
             features: memmem(json, b"EXT_mesh_features"),
         }
     }
@@ -140,6 +142,7 @@ impl Marks {
             || self.copyright
             || self.meshopt
             || self.basisu
+            || self.quantized
             || self.features)
     }
 }
@@ -713,6 +716,93 @@ pub fn decode_meshopt_views(
     Ok(new_bin)
 }
 
+pub fn dequantize_attributes(
+    json: &mut serde_json::Value,
+    bin: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut attributes: Vec<(String, usize)> = Vec::new();
+    for mesh in json["meshes"].as_array().into_iter().flatten() {
+        for primitive in mesh["primitives"].as_array().into_iter().flatten() {
+            for (name, accessor) in primitive["attributes"].as_object().into_iter().flatten() {
+                let index = accessor
+                    .as_u64()
+                    .ok_or("attribute without an accessor index")?;
+                attributes.push((name.clone(), index as usize));
+            }
+        }
+    }
+    for (name, index) in attributes {
+        let accessor = &json["accessors"][index];
+        if accessor["componentType"] == 5126 {
+            continue;
+        }
+        let quantized = matches!(name.as_str(), "POSITION" | "NORMAL" | "TANGENT")
+            || name.starts_with("TEXCOORD_");
+        if !quantized {
+            continue;
+        }
+        if !accessor["sparse"].is_null() {
+            return Err(format!("{name}: sparse quantized accessor"));
+        }
+        match accessor["type"].as_str() {
+            Some("VEC2") => dequantize_accessor::<2>(json, bin, index)?,
+            Some("VEC3") => dequantize_accessor::<3>(json, bin, index)?,
+            Some("VEC4") => dequantize_accessor::<4>(json, bin, index)?,
+            other => return Err(format!("{name}: quantized accessor of type {other:?}")),
+        }
+    }
+    if let Some(buffer) = json.pointer_mut("/buffers/0") {
+        *buffer = serde_json::json!({ "byteLength": bin.len() });
+    }
+    for list in ["extensionsUsed", "extensionsRequired"] {
+        if let Some(arr) = json.get_mut(list).and_then(|v| v.as_array_mut()) {
+            arr.retain(|v| v.as_str() != Some("KHR_mesh_quantization"));
+            if arr.is_empty() {
+                json.as_object_mut().unwrap().remove(list);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn dequantize_accessor<const N: usize>(
+    json: &mut serde_json::Value,
+    bin: &mut Vec<u8>,
+    index: usize,
+) -> Result<(), String> {
+    let values = read_accessor::<N>(json, Some(bin), index)?;
+    while !bin.len().is_multiple_of(4) {
+        bin.push(0);
+    }
+    let offset = bin.len();
+    let mut low = [f32::INFINITY; N];
+    let mut high = [f32::NEG_INFINITY; N];
+    for value in &values {
+        for (component, number) in value.iter().enumerate() {
+            low[component] = low[component].min(*number);
+            high[component] = high[component].max(*number);
+            bin.extend_from_slice(&number.to_le_bytes());
+        }
+    }
+    let view = push_json(
+        json,
+        "bufferViews",
+        serde_json::json!({
+            "buffer": 0, "byteOffset": offset, "byteLength": bin.len() - offset, "target": 34962,
+        }),
+    );
+    let components = json["accessors"][index]["type"].clone();
+    let mut accessor = serde_json::json!({
+        "bufferView": view, "componentType": 5126, "count": values.len(), "type": components,
+    });
+    if !values.is_empty() {
+        accessor["min"] = serde_json::json!(low.as_slice());
+        accessor["max"] = serde_json::json!(high.as_slice());
+    }
+    json["accessors"][index] = accessor;
+    Ok(())
+}
+
 // ── KHR_texture_basisu preprocessing (KTX2 tile textures) ────────────────────
 
 /// Rewrite `KHR_texture_basisu` textures so the `gltf` crate (which doesn't
@@ -1119,8 +1209,8 @@ pub fn prepare_would_decline(bytes: &[u8], georeferenced: bool) -> bool {
 /// round trip (two worker-side copies of a multi-MB GLB) to get its own bytes
 /// back and decode inline — strictly worse than [`prepare_would_decline`]'s
 /// answer, which never dispatches it. The one decline reason a marker scan can
-/// see, a surviving `extensionsRequired` (`KHR_mesh_quantization` and anything
-/// else no pass here handles), keeps declining here. The scan cannot see WHICH
+/// see, a surviving `extensionsRequired` (anything no pass here handles),
+/// keeps declining here. The scan cannot see WHICH
 /// extension, so a tile requiring only `KHR_materials_unlit` (which extracts)
 /// declines here too: one skipped extraction, never a wasted trip.
 ///
@@ -1352,6 +1442,11 @@ fn prepare_tile_inner(
             decoded,
         )?);
     }
+    if marks.quantized {
+        let mut floats = new_bin.unwrap_or_else(|| bin.unwrap_or_default().to_vec());
+        dequantize_attributes(&mut json, &mut floats)?;
+        new_bin = Some(floats);
+    }
     if marks.basisu {
         preprocess_basisu(&mut json);
     }
@@ -1378,7 +1473,7 @@ fn prepare_tile_inner(
 
     let glb = if meshes.is_some() {
         Vec::new()
-    } else if nodes_rebased || stripped || marks.meshopt || marks.basisu {
+    } else if nodes_rebased || stripped || marks.meshopt || marks.quantized || marks.basisu {
         let json_bytes = serde_json::to_vec(&json).map_err(|e| format!("tile splice json: {e}"))?;
         assemble_glb(&json_bytes, bin.unwrap_or(&[]))
     } else {
@@ -1648,8 +1743,8 @@ mod tests {
             r#"{"extensionsUsed":["KHR_gaussian_splatting"]}"#,
             // Untextured, nothing to rewrite, but `extract_tile_meshes` declines
             // any surviving `extensionsRequired` — so does the triage, or every
-            // quantized tile pays the round trip to learn that.
-            r#"{"extensionsRequired":["KHR_mesh_quantization"],"meshes":[]}"#,
+            // such tile pays the round trip to learn that.
+            r#"{"extensionsRequired":["KHR_something_new"],"meshes":[]}"#,
         ] {
             assert!(
                 extract_would_decline(json.as_bytes(), false),
@@ -1673,6 +1768,63 @@ mod tests {
         let meshopt = br#"{"extensionsUsed":["EXT_meshopt_compression"],"extensionsRequired":["EXT_meshopt_compression"]}"#;
         assert!(!extract_would_decline(meshopt, false), "meshopt dispatches");
         assert!(!extract_would_decline(meshopt, true), "meshopt dispatches");
+    }
+
+    #[test]
+    fn quantized_attributes_become_floats() {
+        let mut bin = Vec::new();
+        for position in [[0u16, 0, 0, 0], [65535, 100, 0, 0], [0, 200, 300, 0]] {
+            bin.extend(position.iter().flat_map(|v| v.to_le_bytes()));
+        }
+        for normal in [[0i8, 0, 127, 0], [127, 0, 0, 0], [0, -127, 0, 0]] {
+            bin.extend(normal.iter().map(|v| *v as u8));
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": ["KHR_mesh_quantization"],
+            "extensionsRequired": ["KHR_mesh_quantization"],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 24, "byteStride": 8 },
+                { "buffer": 0, "byteOffset": 24, "byteLength": 12, "byteStride": 4 },
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5123, "count": 3, "type": "VEC3",
+                  "min": [0, 0, 0], "max": [65535, 200, 300] },
+                { "bufferView": 1, "componentType": 5120, "normalized": true, "count": 3, "type": "VEC3" },
+            ],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0, "NORMAL": 1 } }] }],
+            "nodes": [{ "mesh": 0, "scale": [0.5, 0.5, 0.5] }],
+            "scenes": [{ "nodes": [0] }],
+        });
+        let tile = assemble_glb(&serde_json::to_vec(&json).unwrap(), &bin);
+
+        assert!(!extract_would_decline(&tile, false));
+        let extracted = prepare_tile_extracting(&tile, false).unwrap().unwrap();
+        assert_eq!(extracted.extract_declined, None);
+        let primitive = &extracted.meshes.unwrap().primitives[0];
+        assert_eq!(
+            primitive.positions,
+            [[0.0, 0.0, 0.0], [65535.0, 100.0, 0.0], [0.0, 200.0, 300.0]]
+        );
+        assert_eq!(
+            primitive.normals.as_deref(),
+            Some(&[[0.0, 0.0, 1.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0]][..])
+        );
+
+        let prepared = prepare_tile(&tile, false).unwrap().unwrap();
+        let (json, _) = split_glb(&prepared.glb).unwrap();
+        assert!(!memmem(json, b"KHR_mesh_quantization"));
+    }
+
+    #[test]
+    fn a_quantized_tile_without_buffers_does_not_panic() {
+        let empty =
+            br#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_mesh_quantization"]}"#;
+        assert!(prepare_tile(empty, false).unwrap().is_some());
+
+        let dangling = br#"{"asset":{"version":"2.0"},"extensionsRequired":["KHR_mesh_quantization"],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}"#;
+        assert!(prepare_tile(dangling, false).is_err());
     }
 
     /// A one-triangle GLB whose two materials use a PNG and a JPEG base-colour
